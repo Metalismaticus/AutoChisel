@@ -82,14 +82,52 @@ namespace AutomaticChiselling
     }
 
     /// <summary>
+    /// What the action button on the Generators tab does. Save is the default
+    /// — produces a .vox in autochisel/models/, dialog stays open. SaveAndLoad
+    /// also closes the dialog and hands the result straight to the chisel flow.
+    /// </summary>
+    public enum GeneratorAction { Save, SaveAndLoad }
+
+    /// <summary>
     /// Interface for shape generators. Implement this to create custom generators.
-    /// Built-in generators and user scripts both implement this.
     /// </summary>
     public interface IShapeGenerator
     {
         string Name { get; }
         string Description { get; }
         ShapeParameter[] Parameters { get; }
+
+        /// <summary>
+        /// Optional: name of a subfolder under autochisel/ that this generator
+        /// uses for its own assets (e.g. an image-to-voxel generator might use
+        /// "images" so players can drop PNGs in autochisel/images/).
+        /// The folder is auto-created when the generator is loaded.
+        /// Return null (default) to skip — most generators need no folder.
+        /// Use <see cref="GeneratorAssets.FolderPath"/> to read the absolute path.
+        /// </summary>
+        string AssetFolderName => null;
+
+        /// <summary>
+        /// Picks the action button on the Generators tab. Default is Save —
+        /// just persist the .vox and let the player load it from Models tab
+        /// when they're ready. Override to SaveAndLoad if your generator should
+        /// also auto-load (closes the browser, opens HUD).
+        /// </summary>
+        GeneratorAction Action => GeneratorAction.Save;
+
+        /// <summary>
+        /// If true, the Generators tab shows three extra buttons next to the
+        /// action button: "Pick: inventory", "Pick: all blocks", "Reset". They
+        /// auto-match each used palette color to the closest block (atlas-color
+        /// distance) and update the live preview to show the picked colors. The
+        /// resulting MaterialMapping is saved as a sidecar alongside the .vox so
+        /// loading the model later skips the manual color-assignment dialog.
+        ///
+        /// Best for generators that produce real RGB palettes from arbitrary
+        /// data (image importer, copy-style). Set to false (default) for shape
+        /// generators that emit a single colour or generic gradients.
+        /// </summary>
+        bool SupportsColorPicker => false;
 
         /// <summary>
         /// Generate a shape. Parameters are passed as object values — cast them
@@ -100,6 +138,45 @@ namespace AutomaticChiselling
         ///   TextInput → (string)p["id"]
         /// </summary>
         GeneratedShape Generate(Dictionary<string, object> parameters);
+    }
+
+    /// <summary>
+    /// Helpers for generator scripts that need their own asset folder under
+    /// autochisel/. Use FolderPath to get the absolute path, ListFiles to scan
+    /// it. The folder is auto-created (also by ScriptLoader on load when the
+    /// generator declares AssetFolderName).
+    /// </summary>
+    public static class GeneratorAssets
+    {
+        /// <summary>Returns the absolute path to autochisel/{name}/, creating it if needed.</summary>
+        public static string FolderPath(string name)
+        {
+            string safe = SanitizeFolderName(name);
+            if (string.IsNullOrEmpty(safe)) return ModPaths.Root;
+            string path = System.IO.Path.Combine(ModPaths.Root, safe);
+            System.IO.Directory.CreateDirectory(path);
+            return path;
+        }
+
+        /// <summary>Lists files in autochisel/{name}/ matching the pattern (e.g. "*.png").</summary>
+        public static string[] ListFiles(string name, string searchPattern = "*")
+        {
+            string folder = FolderPath(name);
+            if (!System.IO.Directory.Exists(folder)) return new string[0];
+            return System.IO.Directory.GetFiles(folder, searchPattern);
+        }
+
+        private static string SanitizeFolderName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return null;
+            var sb = new System.Text.StringBuilder();
+            foreach (char c in name)
+            {
+                if (char.IsLetterOrDigit(c) || c == '-' || c == '_') sb.Append(c);
+                else sb.Append('_');
+            }
+            return sb.ToString().Trim('_');
+        }
     }
 
     /// <summary>

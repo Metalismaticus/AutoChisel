@@ -16,7 +16,16 @@ namespace AutomaticChiselling
     {
         private const int VERSION = 150;
 
-        public static void Write(string filePath, GeneratedShape shape)
+        /// <summary>
+        /// Writes a GeneratedShape to a .vox. When <paramref name="blockAligned"/>
+        /// is true, an extra "ACBA" (AutoChisel Block-Aligned) chunk is added
+        /// to the MAIN block. The mod's reader picks up that marker and loads
+        /// the file WITHOUT the standard MagicaVoxel halfsize-centering or
+        /// bbox normalization, so a model copied from the world keeps its
+        /// original sub-block voxel offsets when reloaded. Files written
+        /// without the flag stay 100% MagicaVoxel-compatible.
+        /// </summary>
+        public static void Write(string filePath, GeneratedShape shape, bool blockAligned = false)
         {
             if (shape == null || shape.Voxels == null)
                 throw new ArgumentException("Shape is null or empty");
@@ -95,6 +104,14 @@ namespace AutomaticChiselling
                             sw.Write(c.Length >= 4 ? c[3] : (byte)255);
                         }
                     });
+
+                    // AutoChisel Block-Aligned marker — see Write() docstring.
+                    // Tiny chunk (single version int) so the file stays small;
+                    // other voxel editors will ignore the unknown chunk.
+                    if (blockAligned)
+                    {
+                        WriteChunk(cw, "ACBA", sw => sw.Write(1));
+                    }
 
                     cw.Flush();
                     var childBytes = childMs.ToArray();

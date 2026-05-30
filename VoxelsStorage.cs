@@ -51,6 +51,13 @@ namespace AutomaticChiselling
         private Vec3i MaxPos = new Vec3i(0, 0, 0);
         private ModelAllign Allign = ModelAllign.Center;
         private Vec3i BlockCorrection = new Vec3i(0, 0, 0);
+        // When true, after envelope normalization the voxels are shifted so the
+        // model sits in the geometric centre of its block envelope on X/Z. This
+        // is a TOGGLEABLE behaviour — exposed in the placement HUD — and is OFF
+        // by default so thin sticker-style models stay flush against a face,
+        // matching the post-2024 default. Y axis is left alone (most models
+        // have a meaningful "ground" face that should stay on the floor).
+        private bool CenterInBlockEnvelope = false;
         private int rotationY = 0;
         private int rotationX = 0;
         private int rotationZ = 0;
@@ -186,25 +193,44 @@ namespace AutomaticChiselling
 
             foreach (var model in voxFile.Models)
             {
-                // MagicaVoxel's scene-graph _t translation targets the BBOX CENTER of
-                // each model. Local voxel coords are 0..size-1, so world voxel =
-                //   local − floor(size/2) + translation
-                // Files with no scene graph leave WorldX/Y/Z = 0 and we still subtract
-                // halfsize, but NormalizeRawVoxelsToOrigin below shifts the resulting
-                // cloud's min back to (0,0,0), so the final layout is unchanged for
-                // single-model legacy files.
-                int halfX = model.SizeX / 2;
-                int halfY = model.SizeY / 2;
-                int halfZ = model.SizeZ / 2;
-                foreach (var v in model.Voxels)
+                if (voxFile.IsBlockAligned)
                 {
-                    int mvX = v.X - halfX + model.WorldX;
-                    int mvY = v.Y - halfY + model.WorldY;
-                    int mvZ = v.Z - halfZ + model.WorldZ;
-                    // MagicaVoxel: Y-up. VS: Y-up but with Z flipped relative to MV's Y.
-                    // Convert: (X, Z, -Y).
-                    Vec3i voxel = new Vec3i(mvX, mvZ, -mvY);
-                    rawVoxels.Add(new RawVoxel(voxel, v.ColorIndex));
+                    // AutoChisel Block-Aligned (copy mode etc.): voxel positions
+                    // were stored AS-IS in chisel-block-local coords by the
+                    // writer. The MV→VS axis flip on Z must still be undone
+                    // (writer applied vox_y = (sizeY-1)-vs_z), but no halfsize
+                    // centering — that would re-introduce the offset loss we
+                    // wrote this chunk to avoid.
+                    int sizeY = model.SizeY;
+                    foreach (var v in model.Voxels)
+                    {
+                        int vs_x = v.X;
+                        int vs_y = v.Z;
+                        int vs_z = (sizeY - 1) - v.Y;
+                        rawVoxels.Add(new RawVoxel(new Vec3i(vs_x, vs_y, vs_z), v.ColorIndex));
+                    }
+                }
+                else
+                {
+                    // Standard MagicaVoxel: scene-graph _t translation targets
+                    // the BBOX CENTER of each model. Local voxel coords are
+                    // 0..size-1, so world voxel = local − floor(size/2) + translation.
+                    // Files with no scene graph leave WorldX/Y/Z = 0 and we still
+                    // subtract halfsize, but NormalizeRawVoxelsToOrigin below
+                    // shifts the resulting cloud's min back to (0,0,0).
+                    int halfX = model.SizeX / 2;
+                    int halfY = model.SizeY / 2;
+                    int halfZ = model.SizeZ / 2;
+                    foreach (var v in model.Voxels)
+                    {
+                        int mvX = v.X - halfX + model.WorldX;
+                        int mvY = v.Y - halfY + model.WorldY;
+                        int mvZ = v.Z - halfZ + model.WorldZ;
+                        // MagicaVoxel: Y-up. VS: Y-up but with Z flipped relative to MV's Y.
+                        // Convert: (X, Z, -Y).
+                        Vec3i voxel = new Vec3i(mvX, mvZ, -mvY);
+                        rawVoxels.Add(new RawVoxel(voxel, v.ColorIndex));
+                    }
                 }
             }
 
@@ -213,7 +239,13 @@ namespace AutomaticChiselling
             // works on origin-aligned voxels. ApplyAlignModel no longer performs
             // this shift — it only shifts by the block-aligned envelope origin
             // so rotated models can preserve their face position within a block.
-            NormalizeRawVoxelsToOrigin();
+            //
+            // Block-aligned files SKIP normalization on purpose: the file's
+            // voxel positions ARE the desired sub-block offsets, normalizing
+            // would collapse the model back to the (0,0,0) corner of its
+            // envelope and lose what we just took the trouble to preserve.
+            if (!voxFile.IsBlockAligned)
+                NormalizeRawVoxelsToOrigin();
         }
 
         /// <summary>
@@ -295,6 +327,45 @@ namespace AutomaticChiselling
             int blockSizeX = (int)Math.Ceiling((maxX + 1) / 16f);
             int blockSizeY = (int)Math.Ceiling((maxY + 1) / 16f);
             int blockSizeZ = (int)Math.Ceiling((maxZ + 1) / 16f);
+
+            // Optional: centre the model inside its block envelope on X/Z. The
+            // envelope is rounded up to a 16-voxel multiple, so a 22-wide model
+            // sits in a 32-wide envelope — shifting so the bbox sits in the
+            // middle of the envelope puts the picture in the middle of the
+            // chisel block. Toggled at runtime from the placement HUD; OFF by
+            // default so flush-mounted designs (decals, signs) stay against
+            // the (0,0,0) corner.
+            //
+            // IMPORTANT: rotated/translated models often have minX > 0 (the
+            // envelope-snap step earlier shifts in 16-voxel chunks, leaving
+            // the bbox somewhere inside the envelope). The previous formula
+            // dx = (envW - (maxX+1))/2 assumed minX==0 and produced an
+            // ASYMMETRIC result when that wasn't the case (the picture would
+            // sit off-centre, with one edge poking out and the other padded).
+            // The corrected math computes the desired left padding from the
+            // bbox WIDTH, then shifts to reach it — works for any minX.
+            if (CenterInBlockEnvelope)
+            {
+                int envW = blockSizeX * 16;
+                int envD = blockSizeZ * 16;
+                int contentW = maxX - minX + 1;
+                int contentD = maxZ - minZ + 1;
+                int desiredLeftPadX = (envW - contentW) / 2;
+                int desiredLeftPadZ = (envD - contentD) / 2;
+                int dx = desiredLeftPadX - minX;
+                int dz = desiredLeftPadZ - minZ;
+                if (dx != 0 || dz != 0)
+                {
+                    for (int i = 0; i < rawVoxels.Count; i++)
+                    {
+                        var rv = rawVoxels[i];
+                        rv.Position = new Vec3i(rv.Position.X + dx, rv.Position.Y, rv.Position.Z + dz);
+                        rawVoxels[i] = rv;
+                    }
+                    minX += dx; maxX += dx;
+                    minZ += dz; maxZ += dz;
+                }
+            }
 
             // Voxels stay pinned to the (0,0,0) corner of their block envelope.
             // Previously we also centered them within the envelope on all three axes,
@@ -437,6 +508,14 @@ namespace AutomaticChiselling
             UpdateModel();
         }
 
+        /// <summary>Toggles X/Z centering inside the block envelope. Caller must rebuild after.</summary>
+        public void SetCenterInBlockEnvelope(bool on)
+        {
+            CenterInBlockEnvelope = on;
+            UpdateModel();
+        }
+        public bool GetCenterInBlockEnvelope() => CenterInBlockEnvelope;
+
         // --- Y axis rotation (horizontal, Left/Right arrows) ---
 
         /// <summary>
@@ -460,11 +539,15 @@ namespace AutomaticChiselling
             if (rotationY == 0 && rotationX == 0 && rotationZ == 0)
                 return;
 
-            // Compute the pre-rotation bbox, then the block-aligned envelope that
-            // contains it. The envelope's CENTER is our pivot for rotations — this
-            // way 180° rotations actually flip thin models (stickers, slabs) to
-            // the opposite face of their block container, matching the user's
-            // "spin the object in my hand" intuition.
+            // Compute the pre-rotation bbox. Rotation pivot is the bbox CENTER
+            // — i.e. the model's own middle, not the chisel-block envelope's
+            // middle. Earlier builds rotated around the envelope centre, which
+            // had a side effect of "flipping" thin slabs to the opposite face
+            // of their containing block on every 180° spin. That looked weird
+            // for offset / centered-OFF models: rotating an asymmetric model
+            // would suddenly shift it across the chisel block. The user's
+            // intuition is "rotate the object in place" — rotating around the
+            // bbox centre keeps the model in the same relative spot.
             int minX = rawVoxels[0].Position.X, maxX = minX;
             int minY = rawVoxels[0].Position.Y, maxY = minY;
             int minZ = rawVoxels[0].Position.Z, maxZ = minZ;
@@ -476,20 +559,15 @@ namespace AutomaticChiselling
                 if (p.Z < minZ) minZ = p.Z; if (p.Z > maxZ) maxZ = p.Z;
             }
 
-            int envMinX = (int)Math.Floor(minX / 16f) * 16;
-            int envMinY = (int)Math.Floor(minY / 16f) * 16;
-            int envMinZ = (int)Math.Floor(minZ / 16f) * 16;
-            int envMaxX = (int)Math.Ceiling((maxX + 1) / 16f) * 16;
-            int envMaxY = (int)Math.Ceiling((maxY + 1) / 16f) * 16;
-            int envMaxZ = (int)Math.Ceiling((maxZ + 1) / 16f) * 16;
-
-            // Center in 2x-integer units. Envelope width is always even (16-aligned),
-            // so envMin + envMax is even, and envMin+envMax-1 is odd. We do all
-            // rotation math in 2x coords to keep integer precision through the
-            // 90°/180°/270° swaps, then halve at the end — result is always exact.
-            int cx2 = envMinX + envMaxX - 1;
-            int cy2 = envMinY + envMaxY - 1;
-            int cz2 = envMinZ + envMaxZ - 1;
+            // Centre in 2x-integer units. (min + max) is always integer so
+            // (min + max) without -1 gives the doubled centre when the bbox
+            // size is odd, or doubled half-integer when it's even — both are
+            // exact halves of an integer. The +cx2 step at the bottom halves
+            // it back; result is integer because 2*pos - cx2 is the same
+            // parity as cx2 (both even or both odd).
+            int cx2 = minX + maxX;
+            int cy2 = minY + maxY;
+            int cz2 = minZ + maxZ;
 
             int stepsY = rotationY / 90;
             int stepsX = rotationX / 90;
@@ -518,10 +596,25 @@ namespace AutomaticChiselling
                     int tmp = x; x = y; y = -tmp;
                 }
 
-                rv.Position = new Vec3i((x + cx2) / 2, (y + cy2) / 2, (z + cz2) / 2);
+                // Use FLOOR division, not C#'s default truncate-toward-zero,
+                // when halving (x+cx2). For values that straddle zero, default
+                // integer division would fold adjacent voxels onto the same
+                // final coord — e.g. (-1)/2 = 0 and (+1)/2 = 0 both collapse
+                // to 0, while the correct floor result is -1 and 0 (distinct).
+                // ConvertToBlockData later silently drops duplicates ("if
+                // already set, skip"), so a single collision produces a
+                // permanent hole in the rotated model.
+                rv.Position = new Vec3i(FloorDiv2(x + cx2), FloorDiv2(y + cy2), FloorDiv2(z + cz2));
                 rawVoxels[i] = rv;
             }
         }
+
+        /// <summary>
+        /// Integer division by 2 with FLOOR semantics. Unlike C#'s built-in
+        /// integer division (truncates toward zero), this rounds DOWN even
+        /// for negative inputs: FloorDiv2(-1) = -1, FloorDiv2(-3) = -2.
+        /// </summary>
+        private static int FloorDiv2(int a) => a >= 0 ? a / 2 : (a - 1) / 2;
 
         private void UpdateModel()
         {
@@ -557,11 +650,21 @@ namespace AutomaticChiselling
         /// (multiple palette slots with the same color → first occurrence wins).
         /// Rewrites voxelBlocks MaterialIndex in-place to use canonical indices.
         /// </summary>
+        // Slot 255 is reserved as the "base block" sentinel: voxels carrying it
+        // (e.g. interior fill from Voxelizer / FillInterior) must NOT show up in
+        // UsedPaletteIndices, otherwise the Color dialog asks the user to assign
+        // a material for "interior gray". They naturally fall through to
+        // MaterialIds[0] = whatever block the player placed in the world via
+        // ChiselConveyor's existing TryGetValue fallback.
+        private const byte BASE_BLOCK_PALETTE_IDX = 255;
+
         private void ComputeUsedPaletteIndices()
         {
             var used = new HashSet<byte>();
             if (rawVoxels != null)
-                foreach (var rv in rawVoxels) used.Add(rv.ColorIndex);
+                foreach (var rv in rawVoxels)
+                    if (rv.ColorIndex != BASE_BLOCK_PALETTE_IDX)
+                        used.Add(rv.ColorIndex);
 
             // Build RGB → canonical (first index with that RGB)
             var rgbToCanonical = new Dictionary<int, byte>();

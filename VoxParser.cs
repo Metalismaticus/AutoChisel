@@ -71,6 +71,15 @@ namespace AutomaticChiselling
         public List<VoxModel> Models = new List<VoxModel>();
         public VoxColor[] Palette = new VoxColor[256];
 
+        // AutoChisel-specific extension. When true, the file was authored with
+        // voxel positions already in chisel-block-local coordinates (size is
+        // multiple of 16, voxels at their natural offsets inside the envelope).
+        // Set by detecting the "ACBA" (AutoChisel Block-Aligned) marker chunk
+        // written by CopyModeManager. Tells the loader to skip both the
+        // MagicaVoxel halfsize-centering step and the bbox normalization so
+        // the model lands with its original sub-block offsets preserved.
+        public bool IsBlockAligned = false;
+
         // Scene-graph tables — populated during parsing, consumed in ResolveSceneGraph.
         internal Dictionary<int, VoxTransformNode> TransformNodes = new Dictionary<int, VoxTransformNode>();
         internal Dictionary<int, VoxGroupNode> GroupNodes = new Dictionary<int, VoxGroupNode>();
@@ -210,6 +219,15 @@ namespace AutomaticChiselling
                             int idx = (i + 1) % 256;
                             result.Palette[idx] = new VoxColor(r, g, b, a);
                         }
+                        break;
+
+                    case "ACBA":
+                        // AutoChisel Block-Aligned marker — content irrelevant,
+                        // its presence flips the loader path. We skip the
+                        // contents (could be a version int or empty).
+                        result.IsBlockAligned = true;
+                        if (contentSize > 0)
+                            reader.ReadBytes(contentSize);
                         break;
 
                     case "nTRN":

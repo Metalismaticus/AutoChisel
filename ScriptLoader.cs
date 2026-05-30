@@ -123,6 +123,18 @@ namespace AutomaticChiselling
                     try
                     {
                         var gen = (IShapeGenerator)Activator.CreateInstance(type);
+                        // Generators may declare a dedicated assets folder (e.g. "images"
+                        // for an image-to-voxel converter). Create it on load so the
+                        // player sees the folder right away and can drop files in.
+                        string folder = gen.AssetFolderName;
+                        if (!string.IsNullOrEmpty(folder))
+                        {
+                            try { GeneratorAssets.FolderPath(folder); }
+                            catch (Exception fe)
+                            {
+                                capi.Logger.Warning($"[AutoChisel] Could not create asset folder '{folder}' for {gen.Name}: {fe.Message}");
+                            }
+                        }
                         generators.Add(gen);
                         capi.Logger.Notification($"[AutoChisel] Loaded user generator: {gen.Name}");
                     }

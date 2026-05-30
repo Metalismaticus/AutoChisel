@@ -175,8 +175,26 @@ namespace AutomaticChiselling
         /// yaw   — rotation around vertical Y axis, in radians (left/right spin).
         /// pitch — rotation around horizontal X axis, in radians (look up/down).
         /// </summary>
+        /// <summary>
+        /// Same as the storage-based overload but accepts an explicit palette override.
+        /// Used by the Materials dialog to preview the model with the actual block
+        /// colors (sampled via Block.GetColorWithoutTint) instead of the .vox palette.
+        /// paletteOverride[i] = null → fall back to storage.Palette[i].
+        /// </summary>
+        public static LoadedTexture CreatePreviewTexture3D(ICoreClientAPI capi, VoxelsStorage storage,
+            int texSize, double yaw, double pitch, byte[][] paletteOverride)
+        {
+            return CreatePreviewTexture3DInternal(capi, storage, texSize, yaw, pitch, paletteOverride);
+        }
+
         public static LoadedTexture CreatePreviewTexture3D(ICoreClientAPI capi, VoxelsStorage storage,
             int texSize, double yaw, double pitch)
+        {
+            return CreatePreviewTexture3DInternal(capi, storage, texSize, yaw, pitch, null);
+        }
+
+        private static LoadedTexture CreatePreviewTexture3DInternal(ICoreClientAPI capi, VoxelsStorage storage,
+            int texSize, double yaw, double pitch, byte[][] paletteOverride)
         {
             try
             {
@@ -302,11 +320,18 @@ namespace AutomaticChiselling
                 foreach (var p in projected)
                 {
                     double r = 0.6, g = 0.6, b = 0.6;
-                    if (palette != null && p.ci < palette.Length && palette[p.ci] != null)
+                    // Override wins per-slot — caller can supply assigned-block colors
+                    // for each used palette index and leave the rest null.
+                    byte[] entry = null;
+                    if (paletteOverride != null && p.ci < paletteOverride.Length)
+                        entry = paletteOverride[p.ci];
+                    if (entry == null && palette != null && p.ci < palette.Length)
+                        entry = palette[p.ci];
+                    if (entry != null)
                     {
-                        r = palette[p.ci][0] / 255.0;
-                        g = palette[p.ci][1] / 255.0;
-                        b = palette[p.ci][2] / 255.0;
+                        r = entry[0] / 255.0;
+                        g = entry[1] / 255.0;
+                        b = entry[2] / 255.0;
                     }
 
                     // Highlight if the brightest visible face is the top (+Y, face bit 4).

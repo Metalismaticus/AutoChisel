@@ -28,8 +28,12 @@ namespace AutomaticChiselling
         public static string Scripts => Path.Combine(Root, "scripts");
         public static string Progress => Path.Combine(Root, "progress");
 
-        /// <summary>Folder where players drop .obj (+ .mtl + textures) files to import.</summary>
-        public static string ObjImports => Path.Combine(Root, "obj_imports");
+        /// <summary>Folder where players drop mesh files (.obj/.stl/.ply/.gltf/.glb,
+        /// plus .mtl + textures for OBJ) to import.</summary>
+        public static string MeshImports => Path.Combine(Root, "mesh_imports");
+
+        /// <summary>Old name of <see cref="MeshImports"/>, kept only for one-time migration.</summary>
+        private static string LegacyObjImports => Path.Combine(Root, "obj_imports");
 
         /// <summary>File where per-model palette→block mappings are persisted across sessions.</summary>
         public static string MappingsFile => Path.Combine(Root, "material_mappings.json");
@@ -44,7 +48,17 @@ namespace AutomaticChiselling
             Directory.CreateDirectory(Models);
             Directory.CreateDirectory(Scripts);
             Directory.CreateDirectory(Progress);
-            Directory.CreateDirectory(ObjImports);
+
+            // One-time migration: the import folder used to be "obj_imports" back
+            // when only OBJ was supported. Rename it in place so players keep their
+            // dropped files. Best-effort — if the move fails we just create fresh.
+            try
+            {
+                if (Directory.Exists(LegacyObjImports) && !Directory.Exists(MeshImports))
+                    Directory.Move(LegacyObjImports, MeshImports);
+            }
+            catch { /* fall through to CreateDirectory below */ }
+            Directory.CreateDirectory(MeshImports);
 
             // Write README for scripts — always overwrite so mod updates refresh the doc.
             // (This file is reference, not user-editable.)
@@ -111,6 +125,56 @@ If you paint voxels with different palette indices and supply Palette entries
 for them, the generated model is treated as multi-color end-to-end: the Model
 Browser will show the palette, and Material Mapping lets the player assign a
 different block to each color.
+
+
+ASSET FOLDERS
+-------------
+Generators that need to read user-supplied files (images, configs, etc.)
+can declare a custom subfolder under autochisel/ via the optional
+AssetFolderName property. The folder is auto-created when the generator
+loads, so the player sees an empty folder ready for drops.
+
+Inside Generate(), use GeneratorAssets to find files:
+
+  string folder = GeneratorAssets.FolderPath(""images"");        // absolute path
+  string[] pngs = GeneratorAssets.ListFiles(""images"", ""*.png""); // list contents
+
+Example (image → voxel converter):
+
+  using System.Collections.Generic;
+  using System.IO;
+  using AutomaticChiselling;
+
+  public class ImageVoxelizer : IShapeGenerator
+  {
+      public string Name => ""Image"";
+      public string Description => ""Drop a PNG/JPG into autochisel/images/, then pick it here"";
+      public string AssetFolderName => ""images"";
+
+      public ShapeParameter[] Parameters
+      {
+          get
+          {
+              var files = GeneratorAssets.ListFiles(""images"", ""*.png"");
+              var names = new string[System.Math.Max(1, files.Length)];
+              if (files.Length == 0) names[0] = ""(no files)"";
+              else for (int i = 0; i < files.Length; i++) names[i] = Path.GetFileName(files[i]);
+              return new[] {
+                  new ShapeParameter { Id = ""file"", Label = ""Image"",
+                      Default = names[0], Type = ParameterType.Dropdown,
+                      DropdownValues = names },
+                  new ShapeParameter { Id = ""depth"", Label = ""Depth"",
+                      Default = 1, Min = 1, Max = 32 }
+              };
+          }
+      }
+
+      public GeneratedShape Generate(Dictionary<string, object> p)
+      {
+          // Read p.GetString(""file"", ...) → load image → voxelize → return shape
+          return GeneratedShape.Empty(1, 1, 1);
+      }
+  }
 
 
 EXAMPLES

@@ -14,6 +14,7 @@ namespace AutomaticChiselling
         public string FileName;
         public long FileSize;
         public bool StatsLoaded;
+        public bool LoadFailed;     // true if .vox missing / unreadable / 0 blocks
         public int TotalVoxels;
         public int BlockCount;
         public int ChiselOps;
@@ -105,8 +106,13 @@ namespace AutomaticChiselling
             }
         }
 
-        // Current tab: 0 = Models, 1 = Generators, 2 = Import, 3 = Settings
+        // Current tab: 0 = Models, 1 = Generators, 2 = Import, 3 = Settings, 4 = Copy
         private int currentTab = 0;
+
+        // Copy mode: external callback to start the in-world flow.
+        // Argument is the desired filename (without extension or timestamp).
+        public Action<string> OnStartCopyMode;
+        private string copyFilenameInput = "copy";
 
         // Import tab state
         private List<string> importObjFiles = new List<string>();
@@ -134,6 +140,14 @@ namespace AutomaticChiselling
         private double importDragStartYaw, importDragStartPitch;
         private long importLastDragRebuildMs = 0;
 
+        // Palette picks for the import preview — same idea as genPickedMapping in
+        // the Generators tab. When non-empty, the OBJ preview re-renders with the
+        // chosen blocks' atlas colours, and saving the .vox writes a sidecar
+        // mapping so the Models tab loads it pre-assigned. Cleared automatically
+        // whenever the voxelization signature changes (palette IDs would shift).
+        private MaterialMapping importPickedMapping;
+        private VoxelsStorage cachedImportStorage; // last storage built for the preview
+
         // 3D preview camera for Generators tab (same iso defaults as Import).
         private double genPreviewYaw = 30 * Math.PI / 180.0;
         private double genPreviewPitch = 20 * Math.PI / 180.0;
@@ -143,12 +157,44 @@ namespace AutomaticChiselling
         private double genDragStartYaw, genDragStartPitch;
         private long genLastDragRebuildMs = 0;
 
-        // Generator state
+        // Generator state.
+        // selectedGenerator = -1 → "More online" landing page (no generator UI,
+        // no preview, just a callout with the gallery link). Real generators
+        // start at 0.
         private List<IShapeGenerator> generators = new List<IShapeGenerator>();
-        private int selectedGenerator = 0;
+        private int selectedGenerator = -1;
         private Dictionary<string, object> generatorParams = new Dictionary<string, object>();
         private LoadedTexture generatorPreview;
         private bool saveGeneratedToVox = false;
+
+        // Built-in pixel-art generator shown on its own "Pixel Art" tab (tab 5).
+        // It reuses the whole Generators-tab machinery (params, preview, color
+        // picker, save) via CurrentGen, so there's no duplicated UI code.
+        private readonly PixelArtGenerator pixelArtGen = new PixelArtGenerator();
+        public const int TAB_PIXELART = 5;
+
+        /// <summary>The generator currently being edited: the built-in Pixel Art
+        /// generator on its dedicated tab, otherwise the selected carousel script.
+        /// Null on the generators gallery landing page.</summary>
+        private IShapeGenerator CurrentGen =>
+            currentTab == TAB_PIXELART ? pixelArtGen
+            : (selectedGenerator >= 0 && selectedGenerator < generators.Count ? generators[selectedGenerator] : null);
+
+        /// <summary>True on any tab that uses the generator rendering pipeline.</summary>
+        private bool IsGeneratorTab => currentTab == 1 || currentTab == TAB_PIXELART;
+
+        // Color-picker state for the Generators tab. Populated by the "Pick"
+        // buttons on generators that opt in via SupportsColorPicker. The mapping
+        // is rebuilt fresh whenever generator params change (the palette changes
+        // with them, so old picks would point at stale slots). Saved alongside
+        // the .vox as a sidecar mapping on Generate so the model loads with
+        // colors pre-assigned.
+        private MaterialMapping genPickedMapping;
+        private string genPickedSignature; // params snapshot — clear picks if signature drifts
+
+        // Tracks the currently-open MaterialAssignmentDialog so the in-dialog
+        // "Load" shortcut can dismiss itself before invoking onModelSelected.
+        private MaterialAssignmentDialog openMaterialDialog;
 
         // Pre-computed stats for current generator settings
         private class GenStats
@@ -174,7 +220,8 @@ namespace AutomaticChiselling
         private void LoadGenerators()
         {
             generators.Clear();
-            generators.AddRange(BuiltinGenerators.GetAll());
+            // No built-ins anymore — every generator is a user script in autochisel/scripts/.
+            // See examples/generators/ in the mod source for ready-to-drop reference shapes.
             generators.AddRange(ScriptLoader.LoadUserGenerators(capi));
             ResetGeneratorParams();
         }
@@ -182,9 +229,10 @@ namespace AutomaticChiselling
         private void ResetGeneratorParams()
         {
             generatorParams.Clear();
-            if (generators.Count > 0 && selectedGenerator < generators.Count)
+            var gen = CurrentGen;
+            if (gen != null)
             {
-                foreach (var p in generators[selectedGenerator].Parameters)
+                foreach (var p in gen.Parameters)
                     generatorParams[p.Id] = p.Default;
             }
         }
@@ -252,6 +300,16 @@ namespace AutomaticChiselling
                 var storage = new VoxelsStorage(m.FileName);
                 if (storage.GetBlockCount() > 0)
                 {
+                    // Apply any saved color assignments BEFORE counting ops — coloring
+                    // adds REMOVE+ADD per colored voxel which can dwarf the raw carving
+                    // count (and the resulting time estimate). Without this the listed
+                    // time was carving-only, badly underestimating large colored models.
+                    if (sessionMaterialMappings.TryGetValue(m.FileName, out var cached))
+                    {
+                        m.MaterialMapping = cached.Clone();
+                        storage.MaterialMapping = cached.Clone();
+                    }
+
                     int ops = ChiselConveyor.CountChiselOperations(storage);
                     var dims = storage.GetModelDimensions();
                     m.TotalVoxels = storage.GetTotalVoxelCount();
@@ -265,13 +323,18 @@ namespace AutomaticChiselling
                     m.IsColored = storage.IsColored;
                     m.UsedPaletteIndices = new List<byte>(storage.UsedPaletteIndices);
                     m.Palette = storage.Palette;
-                    // Restore any color assignments the player already made this session.
-                    if (sessionMaterialMappings.TryGetValue(m.FileName, out var cached))
-                        m.MaterialMapping = cached.Clone();
-                    m.StatsLoaded = true;
+                }
+                else
+                {
+                    // File parsed but contains no usable voxel data — treat as broken.
+                    m.LoadFailed = true;
                 }
             }
-            catch { m.StatsLoaded = true; }
+            catch { m.LoadFailed = true; }
+            // Mark stats "loaded" in BOTH the success and failure paths so the row
+            // stops saying "Loading stats..." forever; AddModelRow then chooses
+            // between normal stats and a "Failed to load" message based on LoadFailed.
+            m.StatsLoaded = true;
             nextStatsIndex++;
             needsRecompose = true;
         }
@@ -321,25 +384,33 @@ namespace AutomaticChiselling
                 .AddDialogTitleBar("AutoChisel Browser", () => TryClose())
                 .BeginChildElements();
 
-            // Tab buttons
-            var tab1Bounds = ElementBounds.Fixed(5,   GuiStyle.TitleBarHeight + 2, 120, TAB_H - 4);
-            var tab2Bounds = ElementBounds.Fixed(130, GuiStyle.TitleBarHeight + 2, 120, TAB_H - 4);
-            var tab3Bounds = ElementBounds.Fixed(255, GuiStyle.TitleBarHeight + 2, 120, TAB_H - 4);
-            var tab4Bounds = ElementBounds.Fixed(380, GuiStyle.TitleBarHeight + 2, 120, TAB_H - 4);
-            comp.AddSmallButton("Models", () => { SwitchTab(0); return true; },
-                tab1Bounds, currentTab == 0 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabModels");
-            comp.AddSmallButton("Generators", () => { SwitchTab(1); return true; },
-                tab2Bounds, currentTab == 1 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabGenerators");
-            comp.AddSmallButton("Import OBJ", () => { SwitchTab(2); return true; },
-                tab3Bounds, currentTab == 2 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabImport");
-            comp.AddSmallButton("Settings", () => { SwitchTab(3); return true; },
-                tab4Bounds, currentTab == 3 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabSettings");
+            // Tab buttons (6 tabs @ 120 wide, step 125, starting at x=5).
+            const int TW = 120, TS = 125;
+            double ty = GuiStyle.TitleBarHeight + 2;
+            var tbModels   = ElementBounds.Fixed(5 + 0 * TS, ty, TW, TAB_H - 4);
+            var tbGen      = ElementBounds.Fixed(5 + 1 * TS, ty, TW, TAB_H - 4);
+            var tbImport   = ElementBounds.Fixed(5 + 2 * TS, ty, TW, TAB_H - 4);
+            var tbPixel    = ElementBounds.Fixed(5 + 3 * TS, ty, TW, TAB_H - 4);
+            var tbCopy     = ElementBounds.Fixed(5 + 4 * TS, ty, TW, TAB_H - 4);
+            var tbSettings = ElementBounds.Fixed(5 + 5 * TS, ty, TW, TAB_H - 4);
+            comp.AddSmallButton(Lang.T("Models"), () => { SwitchTab(0); return true; },
+                tbModels, currentTab == 0 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabModels");
+            comp.AddSmallButton(Lang.T("Generators"), () => { SwitchTab(1); return true; },
+                tbGen, currentTab == 1 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabGenerators");
+            comp.AddSmallButton(Lang.T("Import Mesh"), () => { SwitchTab(2); return true; },
+                tbImport, currentTab == 2 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabImport");
+            comp.AddSmallButton(Lang.T("Pixel Art"), () => { SwitchTab(TAB_PIXELART); return true; },
+                tbPixel, currentTab == TAB_PIXELART ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabPixel");
+            comp.AddSmallButton(Lang.T("Copy"), () => { SwitchTab(4); return true; },
+                tbCopy, currentTab == 4 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabCopy");
+            comp.AddSmallButton(Lang.T("Settings"), () => { SwitchTab(3); return true; },
+                tbSettings, currentTab == 3 ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "tabSettings");
 
             // Content
             comp.AddInset(insetBounds, 3);
 
             // Open Folder button — on both tabs
-            comp.AddSmallButton("Open Folder", OnOpenFolder,
+            comp.AddSmallButton(Lang.T("Open Folder"), OnOpenFolder,
                 folderBtnBounds, EnumButtonStyle.Small, "btnOpenFolder");
 
             if (currentTab == 0)
@@ -421,13 +492,40 @@ namespace AutomaticChiselling
             else if (currentTab == 3)
             {
                 // --- SETTINGS TAB ---
-                BuildSettingsTab(comp, insetBounds);
+                // Wrap in clip + container + scrollbar so the language picker +
+                // SP/MP rows + reach + footnotes fit without being clipped, even
+                // when Russian text reflows the description blocks taller.
+                comp.BeginClip(insetClipBounds)
+                    .AddContainer(containerBounds, "settings-content")
+                    .EndClip()
+                    .AddVerticalScrollbar(OnSettingsScrollChanged, scrollbarBounds, "settings-scrollbar");
+                comp.EndChildElements();
+                int settingsContentH = BuildSettingsTab(comp, insetBounds);
                 SingleComposer = comp.Compose();
+                SingleComposer.GetScrollbar("settings-scrollbar")?.SetHeights((float)INSET_H, settingsContentH);
+                OnSettingsScrollChanged(0);
             }
             else if (currentTab == 2)
             {
                 // --- IMPORT TAB (OBJ → voxel) ---
-                BuildImportTab(comp, insetBounds);
+                // Mirrors the Generators tab: clip + full-width scroll container
+                // + scrollbar at the right edge of the inset. The preview box is
+                // drawn at composer level (NOT inside the scrolling container),
+                // so it stays fixed in place while only the controls scroll.
+                comp.BeginClip(insetClipBounds)
+                    .AddContainer(containerBounds, "import-scroll")
+                    .EndClip()
+                    .AddVerticalScrollbar(OnImportScrollChanged, scrollbarBounds, "import-scrollbar");
+                comp.EndChildElements();
+                int importContentH = BuildImportTab(comp, insetBounds);
+                SingleComposer = comp.Compose();
+                SingleComposer.GetScrollbar("import-scrollbar")?.SetHeights((float)INSET_H, importContentH);
+                OnImportScrollChanged(0);
+            }
+            else if (currentTab == 4)
+            {
+                // --- COPY TAB (sample world chisel blocks → .vox) ---
+                BuildCopyTab(comp, insetBounds);
                 SingleComposer = comp.Compose();
             }
             else
@@ -439,26 +537,36 @@ namespace AutomaticChiselling
                     .EndClip()
                     .AddVerticalScrollbar(OnGenScrollChanged, scrollbarBounds, "gen-scrollbar");
 
-                // Preview box — properly parented to insetBounds so it always stays inside
-                // the inset's visible area (ForkContainingChild sets parent + enforces margins).
-                // Layout: 340x340 box at right side of inset, 10px from top/right, centered-ish.
-                const int PV_SIZE = 330;
-                int rightMargin = 20;
-                int topMargin = 10;
-                int leftMargin = DLG_W - PV_SIZE - rightMargin;
-                int bottomMargin = INSET_H - topMargin - PV_SIZE;
-                genPreviewBoxBounds = insetBounds.ForkContainingChild(
-                    leftMargin, topMargin, rightMargin, bottomMargin);
-
-                comp.AddStaticCustomDraw(genPreviewBoxBounds, (ctx, s, b) =>
+                // Preview box — only on real generator pages. Gallery page
+                // (selectedGenerator == -1) is a full-width landing card and
+                // shouldn't have an empty preview frame next to it. The Pixel
+                // Art tab always shows the preview (it has no gallery page).
+                if (currentTab == TAB_PIXELART || selectedGenerator >= 0)
                 {
-                    ctx.SetSourceRGBA(0.08, 0.08, 0.1, 0.85);
-                    RoundRect(ctx, b.drawX, b.drawY, b.InnerWidth, b.InnerHeight, 4);
-                    ctx.Fill();
-                    ctx.SetSourceRGBA(0.3, 0.32, 0.35, 0.4);
-                    RoundRect(ctx, b.drawX, b.drawY, b.InnerWidth, b.InnerHeight, 4);
-                    ctx.LineWidth = 1; ctx.Stroke();
-                });
+                    const int PV_SIZE = 330;
+                    int rightMargin = 20;
+                    int topMargin = 10;
+                    int leftMargin = DLG_W - PV_SIZE - rightMargin;
+                    int bottomMargin = INSET_H - topMargin - PV_SIZE;
+                    genPreviewBoxBounds = insetBounds.ForkContainingChild(
+                        leftMargin, topMargin, rightMargin, bottomMargin);
+
+                    comp.AddStaticCustomDraw(genPreviewBoxBounds, (ctx, s, b) =>
+                    {
+                        ctx.SetSourceRGBA(0.08, 0.08, 0.1, 0.85);
+                        RoundRect(ctx, b.drawX, b.drawY, b.InnerWidth, b.InnerHeight, 4);
+                        ctx.Fill();
+                        ctx.SetSourceRGBA(0.3, 0.32, 0.35, 0.4);
+                        RoundRect(ctx, b.drawX, b.drawY, b.InnerWidth, b.InnerHeight, 4);
+                        ctx.LineWidth = 1; ctx.Stroke();
+                    });
+                }
+                else
+                {
+                    // Clear stale bounds so OnRenderGUI doesn't try to paint into
+                    // them on the gallery page.
+                    genPreviewBoxBounds = null;
+                }
 
                 comp.EndChildElements();
 
@@ -479,6 +587,22 @@ namespace AutomaticChiselling
         private void OnGenScrollChanged(float value)
         {
             var container = SingleComposer?.GetContainer("gen-content");
+            if (container == null) return;
+            container.Bounds.fixedY = 3 - value;
+            container.Bounds.CalcWorldBounds();
+        }
+
+        private void OnSettingsScrollChanged(float value)
+        {
+            var container = SingleComposer?.GetContainer("settings-content");
+            if (container == null) return;
+            container.Bounds.fixedY = 3 - value;
+            container.Bounds.CalcWorldBounds();
+        }
+
+        private void OnImportScrollChanged(float value)
+        {
+            var container = SingleComposer?.GetContainer("import-scroll");
             if (container == null) return;
             container.Bounds.fixedY = 3 - value;
             container.Bounds.CalcWorldBounds();
@@ -516,11 +640,11 @@ namespace AutomaticChiselling
             }));
 
             // Layout (symmetric gaps). Card width is DLG_W-25 (scrollbar takes 25px on right).
-            //   preview  [128]  ←26→  text  ←26→  buttons  [85]  ←20→ card edge
-            //   x=6..134       160..664           690..775            775..795
-            // Buttons live at x=DLG_W-130 (=690), 85 wide, ending at DLG_W-45 (=775).
-            // Card right edge is DLG_W-25 (=795), so button → edge gap = 20px.
-            double tx = 160, tw = DLG_W - tx - 156;
+            //   preview  [128]  ←26→  text  ←26→  buttons  [110]  ←20→ card edge
+            //   x=6..134       160..639           665..775             775..795
+            // Buttons live at x=DLG_W-155 (=665), 110 wide, ending at DLG_W-45 (=775).
+            // Width 110 (was 85) so longer translations like RU "Загрузить" fit.
+            double tx = 160, tw = DLG_W - tx - 181;
 
             // Line 1 — filename (bold, white). Truncated so timestamp-style
             // file names don't run under the Load button.
@@ -528,7 +652,18 @@ namespace AutomaticChiselling
                 EnumTextOrientation.Left, ElementBounds.Fixed(tx, rowBounds.fixedY + 10, tw, 22),
                 CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
 
-            if (m.StatsLoaded)
+            if (m.StatsLoaded && m.LoadFailed)
+            {
+                // Single red message instead of fake zero-stats — users were seeing
+                // "0 ops · 0 voxels · ..." for unreadable .vox files which looked
+                // like a real "tiny model" rather than a load failure.
+                scrollArea.Add(new GuiElementStaticText(capi,
+                    "Failed to load (.vox is missing, corrupted, or empty)",
+                    EnumTextOrientation.Left,
+                    ElementBounds.Fixed(tx, rowBounds.fixedY + 50, tw, 16),
+                    CairoFont.WhiteDetailText().WithColor(new double[] { 0.95, 0.45, 0.45, 1 })));
+            }
+            else if (m.StatsLoaded)
             {
                 // Line 2 — dimensions (blue)
                 scrollArea.Add(new GuiElementStaticText(capi,
@@ -611,29 +746,43 @@ namespace AutomaticChiselling
             // While stats are loading, no buttons are shown — prevents clicking on rows whose
             // data isn't ready, and avoids the jitter from repeated recomposes.
             int capturedIdx = idx;
-            double btnX = DLG_W - 130;   // Card right edge is DLG_W-25, button width 85, margin 20 → 25+20+85=130
-            double btnW = 85, btnH = 32;
+            // Width 110 (was 85) so longer translations like RU "Загрузить" /
+            // "Цвета" / "Просмотр" fit without being truncated.
+            double btnW = 110, btnH = 32;
+            double btnX = DLG_W - 25 - 20 - btnW;
 
-            if (m.StatsLoaded)
+            if (m.StatsLoaded && m.LoadFailed)
+            {
+                // No buttons for broken models — clicking either would crash on
+                // re-loading the unreadable .vox.
+                double centerY = (ROW_H - 20) / 2.0;
+                scrollArea.Add(new GuiElementStaticText(capi, "—", EnumTextOrientation.Center,
+                    ElementBounds.Fixed(btnX, rowBounds.fixedY + centerY, btnW, 20),
+                    CairoFont.WhiteDetailText().WithColor(new double[] { 0.6, 0.35, 0.35, 0.9 })));
+            }
+            else if (m.StatsLoaded)
             {
                 if (m.IsColored)
                 {
                     // Two buttons stacked, centered vertically (ROW_H=140, total height 32+12+32=76 → top at y=32)
                     double topY = (ROW_H - (btnH * 2 + 12)) / 2.0;
-                    scrollArea.Add(new GuiElementTextButton(capi, "Load", CairoFont.ButtonText(),
+                    scrollArea.Add(new GuiElementTextButton(capi, Lang.T("Load"), CairoFont.ButtonText(),
                         CairoFont.ButtonPressedText(), () => { OnSelectModel(capturedIdx); return true; },
                         ElementBounds.Fixed(btnX, rowBounds.fixedY + topY, btnW, btnH), EnumButtonStyle.Small));
-                    scrollArea.Add(new GuiElementTextButton(capi, "Colors", CairoFont.ButtonText(),
+                    scrollArea.Add(new GuiElementTextButton(capi, Lang.T("Colors"), CairoFont.ButtonText(),
                         CairoFont.ButtonPressedText(), () => { OpenMaterialAssignment(capturedIdx); return true; },
                         ElementBounds.Fixed(btnX, rowBounds.fixedY + topY + btnH + 12, btnW, btnH), EnumButtonStyle.Small));
                 }
                 else
                 {
-                    // Single button centered
-                    double centerY = (ROW_H - btnH) / 2.0;
-                    scrollArea.Add(new GuiElementTextButton(capi, "Load", CairoFont.ButtonText(),
+                    // Mono-color: Load + Preview stacked (no palette to assign).
+                    double topY = (ROW_H - (btnH * 2 + 12)) / 2.0;
+                    scrollArea.Add(new GuiElementTextButton(capi, Lang.T("Load"), CairoFont.ButtonText(),
                         CairoFont.ButtonPressedText(), () => { OnSelectModel(capturedIdx); return true; },
-                        ElementBounds.Fixed(btnX, rowBounds.fixedY + centerY, btnW, btnH), EnumButtonStyle.Small));
+                        ElementBounds.Fixed(btnX, rowBounds.fixedY + topY, btnW, btnH), EnumButtonStyle.Small));
+                    scrollArea.Add(new GuiElementTextButton(capi, Lang.T("Preview"), CairoFont.ButtonText(),
+                        CairoFont.ButtonPressedText(), () => { OpenModelPreview(capturedIdx); return true; },
+                        ElementBounds.Fixed(btnX, rowBounds.fixedY + topY + btnH + 12, btnW, btnH), EnumButtonStyle.Small));
                 }
             }
             else
@@ -662,52 +811,84 @@ namespace AutomaticChiselling
         /// </summary>
         private int BuildGeneratorUI(GuiElementContainer area)
         {
-            if (generators.Count == 0)
-            {
-                area.Add(new GuiElementStaticText(capi, "No generators available.",
-                    EnumTextOrientation.Center, ElementBounds.Fixed(0, 20, DLG_W - 30, 25),
-                    CairoFont.WhiteSmallText()));
-                return 50;
-            }
+            // Page navigation has gallery at index -1 plus N real generators
+            // (0..N-1). Use modular arithmetic via PageCount = N + 1.
+            int pageCount = generators.Count + 1; // gallery + real generators
+            // Wrap maps any int to the valid page range [-1 .. N-1]. C#'s %
+            // returns the sign of the dividend, so a plain `(v + 1) % count`
+            // gives -1 for v=-2 (instead of N-1). The `(x % n + n) % n` trick
+            // forces a positive remainder — needed for the left-arrow press
+            // on the gallery page (v=-2) to wrap to the LAST generator.
+            int Wrap(int v) => (((v + 1) % pageCount) + pageCount) % pageCount - 1;
 
-            const double L = 15;      // left margin
-            const double R = 440;     // right column (preview)
+            // Layout matches the Import OBJ tab (L=15, ROW=38, labelW=170, ctrlX=L+labelW+10).
+            const double L = 15;
+            const double R = 440;
             const double pvW = 340;
             const double ROW = 38;
+            const double labelW = 170;
+            const double ctrlX = L + labelW + 10; // = 195, same as OBJ tab
             double y = 15;
 
-            var gen = generators[selectedGenerator];
             pendingTextInputValues.Clear();
 
-            // ---- Shape: < Name > ----
-            area.Add(new GuiElementTextButton(capi, "<",
-                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
-                () => { selectedGenerator = (selectedGenerator - 1 + generators.Count) % generators.Count; ResetGeneratorParams(); SetupDialog(); return true; },
-                ElementBounds.Fixed(L, y, 32, 28), EnumButtonStyle.Small));
+            // Gallery page = -1 → render only the "More generators online" card
+            // and skip the parameter / preview UI entirely. (Carousel tab only —
+            // the Pixel Art tab has a single fixed generator and no gallery.)
+            if (currentTab != TAB_PIXELART && selectedGenerator < 0)
+            {
+                BuildGalleryPage(area, L, ref y, Wrap);
+                return (int)(y + 10);
+            }
 
-            area.Add(new GuiElementStaticText(capi, gen.Name,
-                EnumTextOrientation.Center, ElementBounds.Fixed(L + 42, y + 5, 150, 22),
-                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            var gen = CurrentGen;
+            if (gen == null) return (int)(y + 10);
 
-            area.Add(new GuiElementTextButton(capi, ">",
-                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
-                () => { selectedGenerator = (selectedGenerator + 1) % generators.Count; ResetGeneratorParams(); SetupDialog(); return true; },
-                ElementBounds.Fixed(L + 202, y, 32, 28), EnumButtonStyle.Small));
+            // ---- Title row ----
+            if (currentTab == TAB_PIXELART)
+            {
+                // Single fixed generator: just a centered title, no < > carousel.
+                area.Add(new GuiElementStaticText(capi, gen.Name,
+                    EnumTextOrientation.Center, ElementBounds.Fixed(L, y + 5, 304, 22),
+                    CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            }
+            else
+            {
+                // ---- Shape: < Name > ----
+                // Wider name slot (220) so titles like "Image (pixel art)" don't wrap.
+                area.Add(new GuiElementTextButton(capi, "<",
+                    CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                    () => { selectedGenerator = Wrap(selectedGenerator - 1); ResetGeneratorParams(); SetupDialog(); return true; },
+                    ElementBounds.Fixed(L, y, 32, 28), EnumButtonStyle.Small));
+
+                area.Add(new GuiElementStaticText(capi, gen.Name,
+                    EnumTextOrientation.Center, ElementBounds.Fixed(L + 42, y + 5, 220, 22),
+                    CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+
+                area.Add(new GuiElementTextButton(capi, ">",
+                    CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                    () => { selectedGenerator = Wrap(selectedGenerator + 1); ResetGeneratorParams(); SetupDialog(); return true; },
+                    ElementBounds.Fixed(L + 272, y, 32, 28), EnumButtonStyle.Small));
+            }
             y += 40;
 
             // ---- Description ----
+            // 96px height, then +102 — matches OBJ tab so 4-5 wrapped lines fit
+            // even for verbose descriptions without bleeding into parameter rows.
             area.Add(new GuiElementStaticText(capi, gen.Description,
-                EnumTextOrientation.Left, ElementBounds.Fixed(L, y, 400, 18),
+                EnumTextOrientation.Left, ElementBounds.Fixed(L, y, 400, 96),
                 CairoFont.WhiteDetailText().WithColor(new double[] { 0.6, 0.7, 0.8, 0.8 })));
-            y += 28;
+            y += 102;
 
             // ---- Parameters ----
+            // Layout matches the OBJ tab — labels on the left at L (width labelW),
+            // controls start at ctrlX. Dropdowns are wide enough for filenames.
             foreach (var param in gen.Parameters)
             {
                 string pId = param.Id;
 
                 area.Add(new GuiElementStaticText(capi, param.Label,
-                    EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, 170, 20),
+                    EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
                     CairoFont.WhiteSmallishText()));
 
                 if (param.Type == ParameterType.Checkbox)
@@ -716,7 +897,7 @@ namespace AutomaticChiselling
                     area.Add(new GuiElementTextButton(capi, val ? "ON" : "OFF",
                         CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                         () => { generatorParams[pId] = !ParamBool(pId, false); SetupDialog(); return true; },
-                        ElementBounds.Fixed(L + 180, y, 55, 28), EnumButtonStyle.Small));
+                        ElementBounds.Fixed(ctrlX, y, 55, 28), EnumButtonStyle.Small));
                 }
                 else if (param.Type == ParameterType.Dropdown)
                 {
@@ -727,37 +908,41 @@ namespace AutomaticChiselling
 
                     int ic = idx, lc = vals.Length;
                     string[] vc = vals;
+                    // Same arrangement as OBJ's File row: [<] [text 170] [>]
                     area.Add(new GuiElementTextButton(capi, "<",
                         CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                         () => { generatorParams[pId] = vc[(ic - 1 + lc) % lc]; SetupDialog(); return true; },
-                        ElementBounds.Fixed(L + 180, y, 28, 28), EnumButtonStyle.Small));
-                    area.Add(new GuiElementStaticText(capi, vals[idx],
-                        EnumTextOrientation.Center, ElementBounds.Fixed(L + 212, y + 6, 120, 20),
+                        ElementBounds.Fixed(ctrlX, y, 32, 28), EnumButtonStyle.Small));
+                    // Aggressive filename truncation. The visible bounds is
+                    // 170×20 in base GUI units; bold text wraps to a second
+                    // line if it can't fit horizontally, so we have to be
+                    // strict here. 12 chars + ellipsis is the safe budget
+                    // across the GUI scale range users actually run at.
+                    string display = vals[idx] ?? "";
+                    if (display.Length > 12) display = display.Substring(0, 11) + "…";
+                    area.Add(new GuiElementStaticText(capi, display,
+                        EnumTextOrientation.Center, ElementBounds.Fixed(ctrlX + 36, y + 6, 170, 20),
                         CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
                     area.Add(new GuiElementTextButton(capi, ">",
                         CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                         () => { generatorParams[pId] = vc[(ic + 1) % lc]; SetupDialog(); return true; },
-                        ElementBounds.Fixed(L + 336, y, 28, 28), EnumButtonStyle.Small));
+                        ElementBounds.Fixed(ctrlX + 210, y, 32, 28), EnumButtonStyle.Small));
                 }
                 else if (param.Type == ParameterType.TextInput)
                 {
-                    // Can't use inline GuiElementTextInput inside a scroll container —
-                    // composer focus routing doesn't work. Use a modal popup instead:
-                    // show current value as a clickable button, clicking opens
-                    // GuiDialogTextInput where the user can paste/edit freely.
                     string current = ParamString(pId, param.Default as string ?? "");
                     string display = current;
                     if (string.IsNullOrEmpty(display)) display = "(click to edit)";
-                    // Narrower than before — the 280px button used to overlap the
-                    // preview box on the right. 235px fits cleanly with ~10px gap.
-                    if (display.Length > 22) display = display.Substring(0, 21) + "…";
+                    // 18 chars max so the button text never overlaps the preview box
+                    // on the right (button width 235, ~13 px/char bold text).
+                    if (display.Length > 18) display = display.Substring(0, 17) + "…";
 
                     string capturedPId = pId;
                     string capturedLabel = param.Label;
                     area.Add(new GuiElementTextButton(capi, display,
                         CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                         () => { OpenTextInputPopup(capturedPId, capturedLabel); return true; },
-                        ElementBounds.Fixed(L + 180, y, 235, 28), EnumButtonStyle.Small));
+                        ElementBounds.Fixed(ctrlX, y, 235, 28), EnumButtonStyle.Small));
                 }
                 else // Slider
                 {
@@ -766,14 +951,14 @@ namespace AutomaticChiselling
                     area.Add(new GuiElementTextButton(capi, "-",
                         CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                         () => { generatorParams[pId] = Math.Max(pMin, ParamInt(pId, pMin) - 1); SetupDialog(); return true; },
-                        ElementBounds.Fixed(L + 180, y, 32, 28), EnumButtonStyle.Small));
+                        ElementBounds.Fixed(ctrlX, y, 32, 28), EnumButtonStyle.Small));
                     area.Add(new GuiElementStaticText(capi, val.ToString(),
-                        EnumTextOrientation.Center, ElementBounds.Fixed(L + 216, y + 6, 48, 20),
+                        EnumTextOrientation.Center, ElementBounds.Fixed(ctrlX + 36, y + 6, 48, 20),
                         CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
                     area.Add(new GuiElementTextButton(capi, "+",
                         CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                         () => { generatorParams[pId] = Math.Min(pMax, ParamInt(pId, pMin) + 1); SetupDialog(); return true; },
-                        ElementBounds.Fixed(L + 268, y, 32, 28), EnumButtonStyle.Small));
+                        ElementBounds.Fixed(ctrlX + 88, y, 32, 28), EnumButtonStyle.Small));
                 }
                 y += ROW;
             }
@@ -788,19 +973,44 @@ namespace AutomaticChiselling
             }));
             y += 10;
 
-            // ---- Save-to-.vox checkbox ----
-            area.Add(new GuiElementStaticText(capi, "Save as .vox",
-                EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, 160, 20),
-                CairoFont.WhiteSmallishText()));
-            area.Add(new GuiElementTextButton(capi, saveGeneratedToVox ? "ON" : "OFF",
-                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
-                () => { saveGeneratedToVox = !saveGeneratedToVox; SetupDialog(); return true; },
-                ElementBounds.Fixed(L + 180, y, 55, 28), EnumButtonStyle.Small));
-            y += 40;
+            // ---- Color picker row (only for generators that opt in) ----
+            // Short labels + generous widths matching the working dialogs in
+            // the mod (MaterialAssignmentDialog uses ~10 px/char for buttons).
+            // Layout: [Inventory 130] gap [All blocks 130] gap [Reset 80]
+            if (gen.SupportsColorPicker)
+            {
+                // Bilingual hint above the trio so first-time users know what
+                // these buttons actually do — auto-pick blocks closest in colour
+                // to the model's palette, sourced from either the player's
+                // inventory or the full game registry.
+                area.Add(new GuiElementStaticText(capi,
+                    Lang.T("Auto-pick blocks closest to the model's colours:"),
+                    EnumTextOrientation.Left, ElementBounds.Fixed(L, y, 400, 18),
+                    CairoFont.WhiteDetailText().WithColor(new double[] { 0.65, 0.75, 0.88, 0.9 })));
+                y += 22;
 
-            // ---- Generate button ----
-            area.Add(new GuiElementTextButton(capi,
-                saveGeneratedToVox ? "Generate · Save · Load" : "Generate & Load",
+                bool hasPicks = genPickedMapping != null && !genPickedMapping.IsEmpty;
+                area.Add(new GuiElementTextButton(capi, Lang.T("Inventory"),
+                    CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                    () => { GenPickFromInventory(); return true; },
+                    ElementBounds.Fixed(L, y, 130, 32), EnumButtonStyle.Normal));
+                area.Add(new GuiElementTextButton(capi, Lang.T("All blocks"),
+                    CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                    () => { GenPickFromAllBlocks(); return true; },
+                    ElementBounds.Fixed(L + 140, y, 130, 32), EnumButtonStyle.Normal));
+                area.Add(new GuiElementTextButton(capi, Lang.T("Reset"),
+                    CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                    () => { GenResetPick(); return true; },
+                    ElementBounds.Fixed(L + 280, y, 80, 32),
+                    hasPicks ? EnumButtonStyle.Normal : EnumButtonStyle.Small));
+                y += 42;
+            }
+
+            // ---- Generate button — script picks Save vs Save+Load via gen.Action ----
+            string actionLabel = gen.Action == GeneratorAction.SaveAndLoad
+                ? Lang.T("Generate · Save · Load")
+                : Lang.T("Generate · Save");
+            area.Add(new GuiElementTextButton(capi, actionLabel,
                 CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                 () => { OnGenerate(); return true; },
                 ElementBounds.Fixed(L, y, 240, 34), EnumButtonStyle.Normal));
@@ -853,6 +1063,176 @@ namespace AutomaticChiselling
         }
 
         /// <summary>
+        /// Renders the Generators tab's "More online" landing page (selectedGenerator == -1).
+        /// Just navigation arrows + a centred card with description and link button.
+        /// No preview, no parameter rows.
+        /// </summary>
+        private void BuildGalleryPage(GuiElementContainer area, double L, ref double y, Func<int, int> wrap)
+        {
+            // Page is centred horizontally inside the inset's content width.
+            // INNER_W = inset width minus left/right padding the inset itself
+            // applies. The earlier hard-coded "L + 10" anchor pinned the card
+            // to the left and looked off-balance; this pinning to the inset
+            // centre matches what the user expects from a hero/landing card.
+            const double INNER_W = DLG_W - 20; // approximate usable width inside inset
+
+            // < title > nav header — sits ABOVE the card, centred. Width 220
+            // keeps it visually narrow so the < > arrows hug the title.
+            const double NAV_W = 240;
+            double navX = (INNER_W - NAV_W) / 2;
+            area.Add(new GuiElementTextButton(capi, "<",
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => { selectedGenerator = wrap(selectedGenerator - 1); genPromptCopied = false; ResetGeneratorParams(); SetupDialog(); return true; },
+                ElementBounds.Fixed(navX, y, 32, 28), EnumButtonStyle.Small));
+            area.Add(new GuiElementStaticText(capi, Lang.T("More online"),
+                EnumTextOrientation.Center, ElementBounds.Fixed(navX + 36, y + 5, NAV_W - 72, 22),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            area.Add(new GuiElementTextButton(capi, ">",
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => { selectedGenerator = wrap(selectedGenerator + 1); genPromptCopied = false; ResetGeneratorParams(); SetupDialog(); return true; },
+                ElementBounds.Fixed(navX + NAV_W - 32, y, 32, 28), EnumButtonStyle.Small));
+            y += 56;
+
+            // Hero card — 480 wide so the wrapped description has comfortable
+            // measure (the old 380 forced 4-5 narrow lines). Centred in the
+            // inset by computing cardX from INNER_W.
+            const double CARD_W = 520;
+            const double CARD_H = 220;
+            double cardX = (INNER_W - CARD_W) / 2;
+            area.Add(new GuiElementCustomDraw(capi, ElementBounds.Fixed(cardX, y, CARD_W, CARD_H), (ctx, s, b) =>
+            {
+                ctx.SetSourceRGBA(0.10, 0.12, 0.18, 0.55);
+                RoundRect(ctx, b.drawX, b.drawY, b.InnerWidth, b.InnerHeight, 8);
+                ctx.Fill();
+                ctx.SetSourceRGBA(0.35, 0.45, 0.65, 0.45);
+                RoundRect(ctx, b.drawX + 0.5, b.drawY + 0.5, b.InnerWidth - 1, b.InnerHeight - 1, 8);
+                ctx.LineWidth = 1; ctx.Stroke();
+            }));
+
+            // Title — bold, slightly larger
+            area.Add(new GuiElementStaticText(capi, Lang.T("More generators online"),
+                EnumTextOrientation.Center,
+                ElementBounds.Fixed(cardX, y + 22, CARD_W, 26),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)
+                    .WithColor(new double[] { 0.85, 0.92, 1.0, 1.0 })));
+
+            // Description — wraps within the card
+            area.Add(new GuiElementStaticText(capi,
+                Lang.T("Browse community-made generator scripts: image filters, QR codes, fonts, custom shapes. Drop the downloaded .cs file into autochisel/scripts/ — it appears in this tab next time you open the browser."),
+                EnumTextOrientation.Center,
+                ElementBounds.Fixed(cardX + 24, y + 60, CARD_W - 48, 100),
+                CairoFont.WhiteDetailText().WithColor(new double[] { 0.65, 0.75, 0.88, 0.9 })));
+
+            // Centred button at the bottom of the card. Use a real arrow glyph
+            // (»→ pair) instead of the box-rendered "↗", which falls back to a
+            // placeholder square on the dialog font.
+            const double BTN_W = 240, BTN_H = 32;
+            area.Add(new GuiElementTextButton(capi, Lang.T("Browse online »"),
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => { OpenGeneratorGallery(); return true; },
+                ElementBounds.Fixed(cardX + (CARD_W - BTN_W) / 2, y + CARD_H - BTN_H - 18, BTN_W, BTN_H),
+                EnumButtonStyle.Normal));
+
+            y += CARD_H + 14;
+
+            // ---- "Generate one with AI" card ----------------------------------
+            // For players who can't find a ready-made script: a step-by-step
+            // guide to have Claude / ChatGPT / Gemini write the generator from
+            // our README, with one-click "open the scripts folder" and "copy the
+            // prompt" buttons so there's nothing to type by hand.
+            const double AICARD_H = 300;
+            area.Add(new GuiElementCustomDraw(capi, ElementBounds.Fixed(cardX, y, CARD_W, AICARD_H), (ctx, s, b) =>
+            {
+                ctx.SetSourceRGBA(0.10, 0.16, 0.13, 0.55);
+                RoundRect(ctx, b.drawX, b.drawY, b.InnerWidth, b.InnerHeight, 8);
+                ctx.Fill();
+                ctx.SetSourceRGBA(0.40, 0.62, 0.48, 0.45);
+                RoundRect(ctx, b.drawX + 0.5, b.drawY + 0.5, b.InnerWidth - 1, b.InnerHeight - 1, 8);
+                ctx.LineWidth = 1; ctx.Stroke();
+            }));
+
+            area.Add(new GuiElementStaticText(capi, Lang.T("No script? Generate one with AI"),
+                EnumTextOrientation.Center,
+                ElementBounds.Fixed(cardX, y + 18, CARD_W, 26),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)
+                    .WithColor(new double[] { 0.85, 1.0, 0.90, 1.0 })));
+
+            area.Add(new GuiElementStaticText(capi,
+                Lang.T("No coding needed — let an AI write the generator for you:\n1. Click \"Open scripts folder\" and attach README.txt to a chat with Claude, ChatGPT or Gemini.\n2. Click \"Copy AI prompt\", paste it into the chat, and describe the shape you want.\n3. Save the .cs file the AI returns into the scripts folder — it shows up here next time you open this window."),
+                EnumTextOrientation.Left,
+                ElementBounds.Fixed(cardX + 24, y + 50, CARD_W - 48, 150),
+                CairoFont.WhiteDetailText().WithColor(new double[] { 0.70, 0.85, 0.76, 0.92 })));
+
+            // Buttons stacked vertically, full card width — the localized labels
+            // (esp. Russian) are too long to sit side-by-side without overlapping.
+            const double AIBTN_W = CARD_W - 48;
+            double aiBtn2Y = y + AICARD_H - BTN_H - 16;   // bottom: copy prompt
+            double aiBtn1Y = aiBtn2Y - BTN_H - 8;          // above: open folder
+            area.Add(new GuiElementTextButton(capi, Lang.T("Open scripts folder"),
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => { OpenScriptsFolder(); return true; },
+                ElementBounds.Fixed(cardX + 24, aiBtn1Y, AIBTN_W, BTN_H),
+                EnumButtonStyle.Normal));
+            area.Add(new GuiElementTextButton(capi,
+                genPromptCopied ? Lang.T("Copied!") : Lang.T("Copy AI prompt"),
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => { CopyGeneratorPrompt(); return true; },
+                ElementBounds.Fixed(cardX + 24, aiBtn2Y, AIBTN_W, BTN_H),
+                EnumButtonStyle.Normal));
+
+            y += AICARD_H + 14;
+        }
+
+        /// <summary>URL where players can browse community-made generator scripts.</summary>
+        private const string GENERATOR_GALLERY_URL =
+            "https://github.com/Metalismaticus/Generators-for-Automatic-chiselling-REBORN";
+
+        private void OpenGeneratorGallery()
+        {
+            try
+            {
+                System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo
+                {
+                    FileName = GENERATOR_GALLERY_URL,
+                    UseShellExecute = true
+                });
+            }
+            catch (Exception e)
+            {
+                capi.ShowChatMessage($"[AutoChisel] Couldn't open browser: {e.Message}");
+            }
+        }
+
+        /// <summary>True after the AI prompt was copied this session — flips the
+        /// "Copy AI prompt" button label to "Copied!". Reset on navigation.</summary>
+        private bool genPromptCopied;
+
+        /// <summary>Opens autochisel/scripts/ in the OS file browser so the player
+        /// can grab README.txt to attach to an AI chat (and drop new .cs scripts).</summary>
+        private void OpenScriptsFolder()
+        {
+            try { System.Diagnostics.Process.Start("explorer.exe", ModPaths.Scripts); }
+            catch (Exception e) { capi.ShowChatMessage($"[AutoChisel] Couldn't open folder: {e.Message}"); }
+        }
+
+        /// <summary>Copies the ready-made AI prompt to the clipboard so the player
+        /// can paste it straight into Claude / ChatGPT / Gemini alongside README.txt.</summary>
+        private void CopyGeneratorPrompt()
+        {
+            try
+            {
+                capi.Forms.SetClipboardText(Lang.T("I'm using the \"Automatic Chiselling REBORN\" mod for Vintage Story and need a custom shape generator: a single self-contained C# file with a class implementing IShapeGenerator. I've attached README.txt, which documents the IShapeGenerator interface, ShapeParameter, GeneratedShape, the coordinate system (X=width, Y=up, Z=depth) and full working examples. Please follow it exactly and return ONE .cs file with no extra dependencies. The generator should do the following: [DESCRIBE THE SHAPE YOU WANT HERE]."));
+                genPromptCopied = true;
+                SetupDialog(); // re-render so the button reads "Copied!"
+            }
+            catch (Exception e)
+            {
+                capi.ShowChatMessage($"[AutoChisel] Copy failed: {e.Message}");
+            }
+        }
+
+
+        /// <summary>
         /// Opens a modal popup for editing a long string parameter. The popup
         /// has its own composer with a proper interactive TextInput, so keyboard
         /// focus / paste / edit work reliably even though our main dialog has a
@@ -889,7 +1269,14 @@ namespace AutomaticChiselling
 
         private void SwitchTab(int tab)
         {
+            // If the active generator changes (e.g. carousel ↔ Pixel Art tab),
+            // re-seed the shared param dict with the new generator's defaults.
+            // Same-generator tab hops (e.g. Generators → Copy → Generators) keep
+            // the player's in-progress params untouched.
+            var prevGen = CurrentGen;
             currentTab = tab;
+            genPromptCopied = false;
+            if (CurrentGen != prevGen) ResetGeneratorParams();
             SetupDialog();
         }
 
@@ -899,17 +1286,20 @@ namespace AutomaticChiselling
         /// with how Generators tab builds its UI.
         /// </summary>
         /// <summary>
-        /// Renders the Import tab — scan obj_imports/ folder, pick a .obj, tune
+        /// Renders the Import tab — scan mesh_imports/ folder, pick a mesh, tune
         /// voxelization params, preview the result, then generate & load like any
         /// other model. Kd diffuse colors drive the palette; textures are ignored
         /// in v1 for cross-platform compatibility (no System.Drawing.Common).
         /// </summary>
-        private void BuildImportTab(GuiComposer comp, ElementBounds insetBounds)
+        private int BuildImportTab(GuiComposer comp, ElementBounds insetBounds)
         {
             importInsetBounds = insetBounds;
             RescanObjFolder();
 
             // --- Preview box on the RIGHT side of the inset (like Generators tab) ---
+            // Anchored to the inset (NOT the scrolling import-scroll container)
+            // so the picture doesn't scroll with the controls. Drawn at composer
+            // level to match the Generators tab convention.
             const int PV_SIZE = 330;
             int rightMargin = 20;
             int topMargin = 10;
@@ -928,12 +1318,10 @@ namespace AutomaticChiselling
                 ctx.LineWidth = 1; ctx.Stroke();
             });
 
-            // --- Controls container on the LEFT side ---
-            // leftPad=20; rightPad reserves the preview column + a 16px gap.
-            var area2 = insetBounds.ForkContainingChild(20, 12, PV_SIZE + rightMargin + 16, 12);
-            comp.AddContainer(area2, "import-content");
-            comp.EndChildElements();
-            var area = comp.GetContainer("import-content");
+            // --- Controls container reuses the scrolling "import-scroll"
+            //     container created in SetupDialog so the controls scroll while
+            //     the preview stays anchored. ---
+            var area = comp.GetContainer("import-scroll");
 
             // Clamp file selection BEFORE firing the preview rebuild — otherwise
             // on the first tab open selectedIdx == -1 and the rebuild is a no-op,
@@ -960,47 +1348,44 @@ namespace AutomaticChiselling
             double y = 0;
 
             // --- Header ---
-            area.Add(new GuiElementStaticText(capi, "Import .obj → voxel",
+            area.Add(new GuiElementStaticText(capi, Lang.T("Import mesh → voxel"),
                 EnumTextOrientation.Left, ElementBounds.Fixed(L, y, 400, 22),
                 CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
             y += 26;
 
             area.Add(new GuiElementStaticText(capi,
-                "Drop .obj + .mtl files into autochisel/obj_imports/. Colors come from the material Kd values. Textures (map_Kd) are not sampled in this version.",
-                EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 52),
+                Lang.T("Drop .obj/.stl/.ply/.gltf/.glb into autochisel/mesh_imports/ (.obj also takes .mtl + textures). Colors come from OBJ/glTF materials & textures (any format SkiaSharp decodes) or PLY/glTF per-vertex colors, sampled and quantized to the palette via median-cut. STL is colorless (gray)."),
+                EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 90),
                 CairoFont.WhiteDetailText().WithColor(new double[] { 0.65, 0.75, 0.85, 0.85 })));
-            y += 58;
+            y += 96;
 
             // --- File selector ---
             if (importObjFiles.Count == 0)
             {
                 area.Add(new GuiElementStaticText(capi,
-                    "No .obj files found in autochisel/obj_imports/.",
+                    Lang.T("No .obj/.stl/.ply/.gltf/.glb files found in autochisel/mesh_imports/."),
                     EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 20),
                     CairoFont.WhiteSmallishText().WithColor(new double[] { 1.0, 0.75, 0.5, 1.0 })));
                 y += 28;
-                area.Add(new GuiElementTextButton(capi, "Open Folder",
+                area.Add(new GuiElementTextButton(capi, Lang.T("Open Folder"),
                     CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                     () => { OpenObjFolder(); return true; },
                     ElementBounds.Fixed(L, y, 140, 28), EnumButtonStyle.Small));
-                return;
+                return (int)(y + 40);
             }
 
             if (importSelectedIdx < 0 || importSelectedIdx >= importObjFiles.Count)
                 importSelectedIdx = 0;
             string selName = System.IO.Path.GetFileName(importObjFiles[importSelectedIdx]);
 
-            area.Add(new GuiElementStaticText(capi, "File",
+            area.Add(new GuiElementStaticText(capi, Lang.T("File"),
                 EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
             // Filename row: ["<"] [centered name, truncated if long] [">"]
-            // Strip ".obj" then suffix-truncate to keep the row from wrapping
-            // into the next field. The 170-wide bounds comfortably fits the
-            // 20-char + "..." form at every GUI scale.
-            string displayName = selName;
-            if (!string.IsNullOrEmpty(displayName)
-                && displayName.EndsWith(".obj", StringComparison.OrdinalIgnoreCase))
-                displayName = displayName.Substring(0, displayName.Length - 4);
+            // Strip the extension then suffix-truncate to keep the row from
+            // wrapping into the next field. The 170-wide bounds comfortably fits
+            // the 20-char + "..." form at every GUI scale.
+            string displayName = System.IO.Path.GetFileNameWithoutExtension(selName);
             displayName = TruncateName(displayName);
 
             area.Add(new GuiElementTextButton(capi, "<",
@@ -1023,7 +1408,7 @@ namespace AutomaticChiselling
             y += ROW;
 
             // --- Resolution slider ---
-            area.Add(new GuiElementStaticText(capi, "Resolution (voxels)",
+            area.Add(new GuiElementStaticText(capi, Lang.T("Resolution (voxels)"),
                 EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
             area.Add(new GuiElementTextButton(capi, "-",
@@ -1045,11 +1430,37 @@ namespace AutomaticChiselling
                 ElementBounds.Fixed(ctrlX + 88, y, 32, 28), EnumButtonStyle.Small));
             y += ROW;
 
-            // --- Fill interior toggle ---
-            area.Add(new GuiElementStaticText(capi, "Fill interior",
+            // --- Palette colors stepper (median-cut quantization target) ---
+            // Discrete steps so each click visibly changes the result and the
+            // user doesn't have to micro-tune. 254 = full palette (no merging),
+            // small values = posterized look / fewer chisel materials needed.
+            area.Add(new GuiElementStaticText(capi, Lang.T("Palette colors"),
                 EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
-            area.Add(new GuiElementTextButton(capi, importSettings.FillInterior ? "ON" : "OFF",
+            area.Add(new GuiElementTextButton(capi, "-",
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => {
+                    importSettings.MaxPaletteColors = StepPaletteColors(importSettings.MaxPaletteColors, -1);
+                    InvalidateImportPreview(); SetupDialog(); return true;
+                },
+                ElementBounds.Fixed(ctrlX, y, 32, 28), EnumButtonStyle.Small));
+            area.Add(new GuiElementStaticText(capi, importSettings.MaxPaletteColors.ToString(),
+                EnumTextOrientation.Center, ElementBounds.Fixed(ctrlX + 36, y + 6, 48, 20),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            area.Add(new GuiElementTextButton(capi, "+",
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => {
+                    importSettings.MaxPaletteColors = StepPaletteColors(importSettings.MaxPaletteColors, +1);
+                    InvalidateImportPreview(); SetupDialog(); return true;
+                },
+                ElementBounds.Fixed(ctrlX + 88, y, 32, 28), EnumButtonStyle.Small));
+            y += ROW;
+
+            // --- Fill interior toggle ---
+            area.Add(new GuiElementStaticText(capi, Lang.T("Fill interior"),
+                EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
+                CairoFont.WhiteSmallishText()));
+            area.Add(new GuiElementTextButton(capi, importSettings.FillInterior ? Lang.T("ON") : Lang.T("OFF"),
                 CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                 () => {
                     importSettings.FillInterior = !importSettings.FillInterior;
@@ -1059,10 +1470,10 @@ namespace AutomaticChiselling
             y += ROW;
 
             // --- Flip Y toggle ---
-            area.Add(new GuiElementStaticText(capi, "Flip Y axis",
+            area.Add(new GuiElementStaticText(capi, Lang.T("Flip Y axis"),
                 EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
-            area.Add(new GuiElementTextButton(capi, importSettings.FlipY ? "ON" : "OFF",
+            area.Add(new GuiElementTextButton(capi, importSettings.FlipY ? Lang.T("ON") : Lang.T("OFF"),
                 CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                 () => {
                     importSettings.FlipY = !importSettings.FlipY;
@@ -1072,13 +1483,28 @@ namespace AutomaticChiselling
             y += ROW;
 
             // --- Swap Y/Z toggle ---
-            area.Add(new GuiElementStaticText(capi, "Swap Y ↔ Z axes",
+            area.Add(new GuiElementStaticText(capi, Lang.T("Swap Y ↔ Z axes"),
                 EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
-            area.Add(new GuiElementTextButton(capi, importSettings.SwapYZ ? "ON" : "OFF",
+            area.Add(new GuiElementTextButton(capi, importSettings.SwapYZ ? Lang.T("ON") : Lang.T("OFF"),
                 CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                 () => {
                     importSettings.SwapYZ = !importSettings.SwapYZ;
+                    InvalidateImportPreview(); SetupDialog(); return true;
+                },
+                ElementBounds.Fixed(ctrlX, y, 55, 28), EnumButtonStyle.Small));
+            y += ROW;
+
+            // --- Center in block toggle ---
+            // OFF (default): model pinned to the (0,0,0) corner of its first chisel block.
+            // ON: grid is padded up to a 16-voxel multiple on each axis, model centered inside.
+            area.Add(new GuiElementStaticText(capi, Lang.T("Center in block"),
+                EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
+                CairoFont.WhiteSmallishText()));
+            area.Add(new GuiElementTextButton(capi, importSettings.CenterInBlock ? Lang.T("ON") : Lang.T("OFF"),
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => {
+                    importSettings.CenterInBlock = !importSettings.CenterInBlock;
                     InvalidateImportPreview(); SetupDialog(); return true;
                 },
                 ElementBounds.Fixed(ctrlX, y, 55, 28), EnumButtonStyle.Small));
@@ -1087,10 +1513,10 @@ namespace AutomaticChiselling
             // --- View angle hint + reset button ---
             // The user rotates the 3D preview by dragging INSIDE the preview box
             // (handled in OnMouseDown/Move/Up below). Button just snaps back to iso.
-            area.Add(new GuiElementStaticText(capi, "View angle",
+            area.Add(new GuiElementStaticText(capi, Lang.T("View angle"),
                 EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
-            area.Add(new GuiElementTextButton(capi, "Reset angle",
+            area.Add(new GuiElementTextButton(capi, Lang.T("Reset angle"),
                 CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                 () => {
                     importPreviewYaw = 30 * Math.PI / 180.0;
@@ -1100,48 +1526,77 @@ namespace AutomaticChiselling
                 ElementBounds.Fixed(ctrlX, y, 120, 28), EnumButtonStyle.Small));
             y += ROW;
 
-            area.Add(new GuiElementStaticText(capi, "Drag inside the preview → rotate camera.",
+            area.Add(new GuiElementStaticText(capi, Lang.T("Drag inside the preview → rotate camera."),
                 EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 18),
                 CairoFont.WhiteDetailText().WithColor(new double[] { 0.6, 0.7, 0.85, 0.8 })));
             y += 22;
 
             // --- Status / last voxelization result ---
+            // Two-line height so the multi-line "Voxelized (textured): ... mesh N tris / M mtl"
+            // status doesn't get clipped by, or overlap with, the action button below.
             if (!string.IsNullOrEmpty(importStatus))
             {
                 area.Add(new GuiElementStaticText(capi, importStatus,
-                    EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 20),
+                    EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 40),
                     CairoFont.WhiteDetailText().WithColor(new double[] { 0.8, 0.9, 0.6, 0.9 })));
-                y += 24;
+                y += 46;
             }
 
-            // --- Save as .vox toggle ---
-            area.Add(new GuiElementStaticText(capi, "Save as .vox",
-                EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
-                CairoFont.WhiteSmallishText()));
-            area.Add(new GuiElementTextButton(capi, importSaveAsVox ? "ON" : "OFF",
-                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
-                () => { importSaveAsVox = !importSaveAsVox; SetupDialog(); return true; },
-                ElementBounds.Fixed(ctrlX, y, 55, 28), EnumButtonStyle.Small));
-            y += ROW;
+            // --- Color picker row (mirrors Generators tab) ---
+            // Same Inventory / All blocks / Reset trio used by SupportsColorPicker
+            // generators. Picks update the live preview (recoloured with chosen
+            // atlas colours) and, on Voxelize · Save, persist as a sidecar so the
+            // Models tab loads the .vox with materials already assigned.
+            if (cachedImportStorage != null && cachedImportStorage.GetBlockCount() > 0)
+            {
+                // Bilingual hint — same wording as the Generators tab.
+                area.Add(new GuiElementStaticText(capi,
+                    Lang.T("Auto-pick blocks closest to the model's colours:"),
+                    EnumTextOrientation.Left, ElementBounds.Fixed(L, y, 400, 18),
+                    CairoFont.WhiteDetailText().WithColor(new double[] { 0.65, 0.75, 0.88, 0.9 })));
+                y += 22;
 
-            // --- Action buttons ---
-            area.Add(new GuiElementTextButton(capi,
-                importSaveAsVox ? "Voxelize · Save · Load" : "Voxelize & Load",
+                bool hasPicks = importPickedMapping != null && !importPickedMapping.IsEmpty;
+                area.Add(new GuiElementTextButton(capi, Lang.T("Inventory"),
+                    CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                    () => { ImportPickFromInventory(); return true; },
+                    ElementBounds.Fixed(L, y, 130, 32), EnumButtonStyle.Normal));
+                area.Add(new GuiElementTextButton(capi, Lang.T("All blocks"),
+                    CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                    () => { ImportPickFromAllBlocks(); return true; },
+                    ElementBounds.Fixed(L + 140, y, 130, 32), EnumButtonStyle.Normal));
+                area.Add(new GuiElementTextButton(capi, Lang.T("Reset"),
+                    CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                    () => { ImportResetPick(); return true; },
+                    ElementBounds.Fixed(L + 280, y, 80, 32),
+                    hasPicks ? EnumButtonStyle.Normal : EnumButtonStyle.Small));
+                y += 42;
+            }
+
+            // --- Action button ---
+            // Voxelize and save to autochisel/models/. The Models tab is the place
+            // to actually load a saved model into the chisel flow.
+            area.Add(new GuiElementTextButton(capi, Lang.T("Voxelize · Save"),
                 CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                 () => { OnImportGenerate(); return true; },
-                ElementBounds.Fixed(L, y, 220, 32), EnumButtonStyle.Normal));
+                ElementBounds.Fixed(L, y, 260, 32), EnumButtonStyle.Normal));
+            y += 40;
+            return (int)y;
         }
 
-        /// <summary>Scans autochisel/obj_imports/ for .obj files (flat, no recursion).</summary>
+        /// <summary>Scans autochisel/mesh_imports/ for importable meshes
+        /// (.obj/.stl/.ply, flat, no recursion).</summary>
         private void RescanObjFolder()
         {
             importObjFiles.Clear();
             try
             {
-                if (SysIO.Directory.Exists(ModPaths.ObjImports))
+                if (SysIO.Directory.Exists(ModPaths.MeshImports))
                 {
-                    var files = SysIO.Directory.GetFiles(ModPaths.ObjImports, "*.obj");
-                    Array.Sort(files);
+                    var files = new System.Collections.Generic.List<string>();
+                    foreach (var ext in MeshImporter.SupportedExtensions)
+                        files.AddRange(SysIO.Directory.GetFiles(ModPaths.MeshImports, "*" + ext));
+                    files.Sort(StringComparer.OrdinalIgnoreCase);
                     importObjFiles.AddRange(files);
                 }
             }
@@ -1153,7 +1608,11 @@ namespace AutomaticChiselling
             importPreviewShape = null;
             importPreviewTexture?.Dispose();
             importPreviewTexture = null;
+            cachedImportStorage = null;
             importStatus = "";
+            // Voxelization is about to rebuild — palette indices will likely
+            // shift, so any picks held against the OLD index space are stale.
+            importPickedMapping = null;
             // NOTE: we deliberately do NOT reset importLastBuiltFor here — the
             // RebuildImportPreviewIfNeeded caller manages that (it needs to
             // compare keys before calling us, and overwrite the key after).
@@ -1180,14 +1639,20 @@ namespace AutomaticChiselling
             InvalidateImportPreview();
             importLastBuiltFor = key;
 
-            var mesh = ObjParser.Parse(path, out string err);
-            if (mesh == null) { importStatus = "OBJ parse failed: " + err; return; }
+            // OBJ parsing and voxelizer per-material progress goes to the
+            // client log only — the previous chat spam was noisy and not
+            // actionable for normal users. Errors / important status still
+            // flow through importStatus and the on-screen status line.
+            Action<string> log = msg => capi.Logger?.Notification("[AutoChisel] " + msg);
 
-            var shape = Voxelizer.Voxelize(mesh, importSettings, out string voxelStatus);
+            var mesh = MeshImporter.Parse(path, out string err, log);
+            if (mesh == null) { importStatus = Lang.T("Mesh parse failed: ") + err; return; }
+
+            var shape = Voxelizer.Voxelize(mesh, importSettings, out string voxelStatus, log);
             if (shape == null)
             {
-                importStatus = (voxelStatus ?? "Voxelization failed.")
-                    + $"  (mesh: {mesh.Triangles.Count:N0} tris)";
+                importStatus = (voxelStatus ?? Lang.T("Voxelization failed."))
+                    + $"  ({Lang.T("mesh")}: {mesh.Triangles.Count:N0} tris)";
                 return;
             }
 
@@ -1207,6 +1672,7 @@ namespace AutomaticChiselling
         {
             importPreviewTexture?.Dispose();
             importPreviewTexture = null;
+            cachedImportStorage = null;
             if (importPreviewShape == null) return;
 
             string baseName = importSelectedIdx >= 0 && importSelectedIdx < importObjFiles.Count
@@ -1215,9 +1681,52 @@ namespace AutomaticChiselling
             var storage = VoxelArrayConverter.FromShape(importPreviewShape, baseName);
             if (storage != null && storage.GetBlockCount() > 0)
             {
+                cachedImportStorage = storage;
+                // If the player auto-picked colours, re-render with the picked
+                // atlas colours instead of the .vox palette so the preview is a
+                // realistic render of the final chiselled model.
+                byte[][] paletteOverride = null;
+                if (importPickedMapping != null && !importPickedMapping.IsEmpty)
+                {
+                    paletteOverride = BlockColorPicker.BuildPaletteOverride(
+                        capi, importPickedMapping, storage.UsedPaletteIndices);
+                }
                 importPreviewTexture = ModelPreview.CreatePreviewTexture3D(
-                    capi, storage, 300, importPreviewYaw, importPreviewPitch);
+                    capi, storage, 300, importPreviewYaw, importPreviewPitch, paletteOverride);
             }
+        }
+
+        // --- Import tab: color picker handlers ---
+
+        private void ImportPickFromInventory()
+        {
+            if (cachedImportStorage == null) return;
+            if (importPickedMapping == null) importPickedMapping = new MaterialMapping();
+            BlockColorPicker.AutoPick(capi, importPickedMapping,
+                cachedImportStorage.UsedPaletteIndices,
+                cachedImportStorage.Palette,
+                BlockColorPicker.InventoryBlocks(capi));
+            RebuildImportTextureOnly();
+            SetupDialog();
+        }
+
+        private void ImportPickFromAllBlocks()
+        {
+            if (cachedImportStorage == null) return;
+            if (importPickedMapping == null) importPickedMapping = new MaterialMapping();
+            BlockColorPicker.AutoPick(capi, importPickedMapping,
+                cachedImportStorage.UsedPaletteIndices,
+                cachedImportStorage.Palette,
+                BlockColorPicker.AllGameBlocks(capi));
+            RebuildImportTextureOnly();
+            SetupDialog();
+        }
+
+        private void ImportResetPick()
+        {
+            importPickedMapping = null;
+            RebuildImportTextureOnly();
+            SetupDialog();
         }
 
         private void OnImportGenerate()
@@ -1248,55 +1757,191 @@ namespace AutomaticChiselling
                 return;
             }
 
-            if (importSaveAsVox)
+            try
             {
-                try
+                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                string fname = $"{SanitizeFilename(baseName)}-{stamp}.vox";
+                string outPath = SysPath.Combine(ModPaths.Models, fname);
+                VoxFileWriter.Write(outPath, importPreviewShape);
+
+                // Persist the picked palette as a sidecar — same flow Generators
+                // and Copy mode use, so the Models tab loads the .vox without
+                // making the player redo the colour assignment.
+                if (importPickedMapping != null && !importPickedMapping.IsEmpty)
                 {
-                    string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-                    string fname = $"{SanitizeFilename(baseName)}-{stamp}.vox";
-                    string outPath = SysPath.Combine(ModPaths.Models, fname);
-                    VoxFileWriter.Write(outPath, importPreviewShape);
+                    string keyNoExt = fname.EndsWith(".vox", StringComparison.OrdinalIgnoreCase)
+                        ? fname.Substring(0, fname.Length - 4) : fname;
+                    RegisterMappingForFile(keyNoExt, importPickedMapping);
+                    importStatus = $"Saved: {fname} (with {importPickedMapping.AssignedCount} pre-mapped materials). Open the Models tab to load it.";
+                    capi.ShowChatMessage($"[AutoChisel] Saved model: {fname} (with {importPickedMapping.AssignedCount} pre-mapped materials)");
+                }
+                else
+                {
+                    importStatus = $"Saved: {fname}. Open the Models tab to load it.";
                     capi.ShowChatMessage($"[AutoChisel] Saved model: {fname}");
                 }
-                catch (Exception e)
-                {
-                    capi.ShowChatMessage($"[AutoChisel] Save failed: {e.Message}");
-                }
+
+                // Refresh the Models tab list immediately so the freshly-saved file
+                // shows up without having to reopen the browser. Same flow as OnGuiOpened.
+                ScanFileList();
+                if (bgTickId != 0) capi.World.UnregisterGameTickListener(bgTickId);
+                bgTickId = capi.World.RegisterGameTickListener(BackgroundComputeTick, 50);
+            }
+            catch (Exception e)
+            {
+                importStatus = $"Save failed: {e.Message}";
+                capi.ShowChatMessage($"[AutoChisel] Save failed: {e.Message}");
             }
 
-            TryClose();
-            onGeneratedModel?.Invoke(storage);
+            SetupDialog();
         }
 
         private void OpenObjFolder()
         {
-            try { System.Diagnostics.Process.Start("explorer.exe", ModPaths.ObjImports); }
+            try { System.Diagnostics.Process.Start("explorer.exe", ModPaths.MeshImports); }
             catch { }
         }
 
-        private void BuildSettingsTab(GuiComposer comp, ElementBounds insetBounds)
+        // ================================================================
+        // Copy tab — sample world chisel blocks into a new .vox file
+        // ================================================================
+
+        private void BuildCopyTab(GuiComposer comp, ElementBounds insetBounds)
+        {
+            var area2 = insetBounds.ForkContainingChild(20, 12, 20, 12);
+            comp.AddContainer(area2, "copy-content");
+            comp.EndChildElements();
+            var area = comp.GetContainer("copy-content");
+
+            const double L = 15;
+            const double labelW = 170;
+            const double ctrlX = L + labelW + 10;
+            const double CTRL_W = 600;
+            double y = 0;
+
+            area.Add(new GuiElementStaticText(capi, Lang.T("Copy world → voxel"),
+                EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 22),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            y += 26;
+
+            area.Add(new GuiElementStaticText(capi,
+                Lang.T("Select two world corners with empty hand: 1st RMB = corner A, 2nd RMB = corner B. While the cube is shown, RMB again resets to a new corner A. LMB anywhere on land (or the Save button on the top bar) confirms and saves to autochisel/models/. Only chisel blocks contribute voxels — stairs/slabs/regular blocks become empty space."),
+                EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 100),
+                CairoFont.WhiteDetailText().WithColor(new double[] { 0.65, 0.75, 0.85, 0.85 })));
+            y += 110;
+
+            // Filename input
+            area.Add(new GuiElementStaticText(capi, Lang.T("Filename"),
+                EnumTextOrientation.Left, ElementBounds.Fixed(L, y + 6, labelW, 20),
+                CairoFont.WhiteSmallishText()));
+
+            // Same modal-popup pattern Generators tab uses — embedded TextInputs don't
+            // play well with our scroll containers, but click-to-edit popups do.
+            string display = string.IsNullOrEmpty(copyFilenameInput) ? Lang.T("(click to edit)") : copyFilenameInput;
+            area.Add(new GuiElementTextButton(capi, display,
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => {
+                    var popup = new TextInputPopup(capi, Lang.T("Filename (without extension)"), copyFilenameInput);
+                    popup.OnSave = text => {
+                        copyFilenameInput = string.IsNullOrWhiteSpace(text) ? "copy" : text.Trim();
+                        SetupDialog();
+                    };
+                    popup.TryOpen();
+                    return true;
+                },
+                ElementBounds.Fixed(ctrlX, y, 280, 28), EnumButtonStyle.Small));
+            y += 44;
+
+            // Action
+            area.Add(new GuiElementTextButton(capi, Lang.T("Start copy mode"),
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => { OnCopyStart(); return true; },
+                ElementBounds.Fixed(L, y, 260, 32), EnumButtonStyle.Normal));
+            y += 38;
+
+            area.Add(new GuiElementStaticText(capi,
+                Lang.T("Closes this window and arms the in-world selector. A floating bar will appear on top."),
+                EnumTextOrientation.Left, ElementBounds.Fixed(L, y, CTRL_W, 18),
+                CairoFont.WhiteDetailText().WithColor(new double[] { 0.55, 0.65, 0.8, 0.8 })));
+        }
+
+        private void OnCopyStart()
+        {
+            TryClose();
+            OnStartCopyMode?.Invoke(copyFilenameInput);
+        }
+
+        /// <summary>
+        /// Refresh the Models list so a freshly-saved .vox (e.g. from Copy mode or
+        /// Import OBJ) shows up without reopening the browser. Safe to call when
+        /// the dialog is closed — it just primes the data for the next open.
+        /// </summary>
+        public void NotifyModelSaved()
+        {
+            ScanFileList();
+            if (bgTickId != 0) capi.World.UnregisterGameTickListener(bgTickId);
+            bgTickId = capi.World.RegisterGameTickListener(BackgroundComputeTick, 50);
+        }
+
+        /// <summary>
+        /// Persist a pre-built MaterialMapping for the given .vox file. Used by
+        /// Copy mode: we already know the block-per-palette-index from the world
+        /// chisel data, so callers can hand us the mapping and skip the manual
+        /// assignment dialog when this model is loaded later.
+        /// </summary>
+        public void RegisterMappingForFile(string voxFileNameNoExt, MaterialMapping mapping)
+        {
+            if (string.IsNullOrEmpty(voxFileNameNoExt) || mapping == null || mapping.IsEmpty) return;
+            sessionMaterialMappings[voxFileNameNoExt] = mapping.Clone();
+            SavePersistedMappings();
+        }
+
+        private int BuildSettingsTab(GuiComposer comp, ElementBounds insetBounds)
         {
             var s = ModSettings.Instance;
             bool isSP = capi.IsSinglePlayer;
 
-            // Child container pinned inside the inset. All element bounds below
-            // are relative to this container's top-left corner — no FixedUnder gymnastics.
-            // insetBounds's AddInset visual frame was already added by SetupDialog.
-            var settingsArea = insetBounds.ForkContainingChild(20, 12, 20, 12);
-            comp.AddContainer(settingsArea, "settings-content");
-            comp.EndChildElements();
-
+            // The "settings-content" GuiElementContainer was created by the
+            // BeginClip/AddContainer/EndClip wrapper in SetupDialog so the page
+            // can scroll. Reuse it instead of adding a new (un-clipped) one.
             var area = comp.GetContainer("settings-content");
 
             const double ROW = 38;
-            const double labelW = 220;
+            // Wide labelW so Russian translations like "Начальных операций
+            // за тик" (~25 chars) fit on a single line at the default GUI
+            // scale. The narrower 220px version wrapped to two lines and
+            // collided visually with the row below.
+            const double labelW = 260;
             const double numX = labelW;
             const double valX = numX + 36;
             const double plusX = valX + 52;
             double y = 0;
 
+            // === Language picker (always at the very top so the rest of the page
+            //     uses the freshly-selected language on next recompose) ===
+            area.Add(new GuiElementStaticText(capi, Lang.T("Language"),
+                EnumTextOrientation.Left,
+                ElementBounds.Fixed(0, y + 6, labelW, 20),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            string langLabel = s.Language == Lang.Language.Russian
+                ? Lang.T("Russian") : Lang.T("English");
+            area.Add(new GuiElementTextButton(capi, langLabel,
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => {
+                    s.Language = s.Language == Lang.Language.Russian
+                        ? Lang.Language.English : Lang.Language.Russian;
+                    s.Save(capi);
+                    SetupDialog();
+                    return true;
+                },
+                ElementBounds.Fixed(numX, y, 140, 28), EnumButtonStyle.Small));
+            // Extra breathing room before the next section. Without it the
+            // RU translations of the Speed-section headers butt right against
+            // the language toggle and the page reads as a wall of text.
+            y += ROW + 20;
+
             // === Header ===
-            area.Add(new GuiElementStaticText(capi, "Chisel speed",
+            area.Add(new GuiElementStaticText(capi, Lang.T("Chisel speed"),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y, 420, 22),
                 CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
@@ -1304,22 +1949,22 @@ namespace AutomaticChiselling
 
             area.Add(new GuiElementStaticText(capi,
                 isSP
-                    ? "Running in SINGLEPLAYER. Editing values for the SP track below."
-                    : "Running in MULTIPLAYER. Editing values for the MP track below.",
+                    ? Lang.T("Running in SINGLEPLAYER. Editing values for the SP track below.")
+                    : Lang.T("Running in MULTIPLAYER. Editing values for the MP track below."),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y, 560, 18),
                 CairoFont.WhiteDetailText().WithColor(new double[] { 0.75, 0.85, 1.0, 0.9 })));
             y += 22;
 
             area.Add(new GuiElementStaticText(capi,
-                "Ops per tick = how many chisel packets the mod sends per tick. Higher = faster, but can lag or desync on a busy server.",
+                Lang.T("Ops per tick = how many chisel packets the mod sends per tick. Higher = faster, but can lag or desync on a busy server."),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y, 560, 36),
                 CairoFont.WhiteDetailText().WithColor(new double[] { 0.65, 0.75, 0.85, 0.85 })));
             y += 40;
 
             // === SP row ===
-            DrawSpeedRow(area, ref y, labelW, numX, valX, plusX, ROW, "Singleplayer",
+            DrawSpeedRow(area, ref y, labelW, numX, valX, plusX, ROW, Lang.T("Singleplayer"),
                 () => s.MaxOpsPerTickSP,
                 v => {
                     s.MaxOpsPerTickSP = Math.Max(1, Math.Min(64, v));
@@ -1332,7 +1977,7 @@ namespace AutomaticChiselling
             y += 6;
 
             // === MP row ===
-            DrawSpeedRow(area, ref y, labelW, numX, valX, plusX, ROW, "Multiplayer",
+            DrawSpeedRow(area, ref y, labelW, numX, valX, plusX, ROW, Lang.T("Multiplayer"),
                 () => s.MaxOpsPerTickMP,
                 v => {
                     s.MaxOpsPerTickMP = Math.Max(1, Math.Min(64, v));
@@ -1345,11 +1990,11 @@ namespace AutomaticChiselling
             y += 10;
 
             // === Adaptive speed toggle ===
-            area.Add(new GuiElementStaticText(capi, "Adaptive speed",
+            area.Add(new GuiElementStaticText(capi, Lang.T("Adaptive speed"),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
-            area.Add(new GuiElementTextButton(capi, s.AdaptiveSpeed ? "ON" : "OFF",
+            area.Add(new GuiElementTextButton(capi, s.AdaptiveSpeed ? Lang.T("ON") : Lang.T("OFF"),
                 CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                 () => {
                     s.AdaptiveSpeed = !s.AdaptiveSpeed;
@@ -1361,19 +2006,84 @@ namespace AutomaticChiselling
             // === Explanation / footnote ===
             area.Add(new GuiElementStaticText(capi,
                 s.AdaptiveSpeed
-                    ? "• Adaptive ON: speed starts at \"Initial\" and ramps up by 1 every 20 successful ticks until it reaches Max. MP lag halves the rate."
-                    : "• Adaptive OFF: speed stays locked at \"Initial\". Use this for slow servers or when you need a predictable rate.",
+                    ? Lang.T("• Adaptive ON: speed starts at \"Initial\" and ramps up by 1 every 20 successful ticks until it reaches Max. MP lag halves the rate.")
+                    : Lang.T("• Adaptive OFF: speed stays locked at \"Initial\". Use this for slow servers or when you need a predictable rate."),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y, 560, 50),
                 CairoFont.WhiteDetailText().WithColor(new double[] { 0.6, 0.7, 0.85, 0.85 })));
             y += 56;
 
+            // === Reach distance ===
+            area.Add(new GuiElementStaticText(capi, Lang.T("Reach distance"),
+                EnumTextOrientation.Left,
+                ElementBounds.Fixed(0, y, 420, 22),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            y += 24;
+
+            area.Add(new GuiElementStaticText(capi,
+                Lang.T("Max distance (in blocks) from the player to a target chisel block. The conveyor pauses if you walk farther; vanilla picking range is 4.5. Ignored in Creative."),
+                EnumTextOrientation.Left,
+                ElementBounds.Fixed(0, y, 560, 36),
+                CairoFont.WhiteDetailText().WithColor(new double[] { 0.65, 0.75, 0.85, 0.85 })));
+            y += 40;
+
+            area.Add(new GuiElementStaticText(capi, Lang.T("Max blocks"),
+                EnumTextOrientation.Left,
+                ElementBounds.Fixed(0, y + 6, labelW, 20),
+                CairoFont.WhiteSmallishText()));
+            area.Add(new GuiElementTextButton(capi, "-",
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => {
+                    s.ReachDistance = Math.Max(1f, (float)Math.Round(s.ReachDistance - 0.5f, 1));
+                    s.Save(capi); SetupDialog(); return true;
+                },
+                ElementBounds.Fixed(numX, y, 32, 28), EnumButtonStyle.Small));
+            area.Add(new GuiElementStaticText(capi, s.ReachDistance.ToString("0.0"),
+                EnumTextOrientation.Center,
+                ElementBounds.Fixed(numX + 36, y + 6, 48, 20),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            area.Add(new GuiElementTextButton(capi, "+",
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => {
+                    s.ReachDistance = Math.Min(64f, (float)Math.Round(s.ReachDistance + 0.5f, 1));
+                    s.Save(capi); SetupDialog(); return true;
+                },
+                ElementBounds.Fixed(numX + 88, y, 32, 28), EnumButtonStyle.Small));
+            y += ROW + 14;
+
+            // === Carve mode auto-throttle ===
+            area.Add(new GuiElementStaticText(capi, Lang.T("Carve mode throttle"),
+                EnumTextOrientation.Left,
+                ElementBounds.Fixed(0, y, 420, 22),
+                CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold)));
+            y += 24;
+            area.Add(new GuiElementStaticText(capi,
+                Lang.T("\"Carve into block\" mode sends 2× the packets per voxel and is sensitive to drops. Auto-throttle halves the speed to keep results clean. Turn off if your server can handle the full rate."),
+                EnumTextOrientation.Left,
+                ElementBounds.Fixed(0, y, 560, 50),
+                CairoFont.WhiteDetailText().WithColor(new double[] { 0.65, 0.75, 0.85, 0.85 })));
+            y += 54;
+            area.Add(new GuiElementStaticText(capi, Lang.T("Auto-throttle carve mode"),
+                EnumTextOrientation.Left,
+                ElementBounds.Fixed(0, y + 6, labelW, 20),
+                CairoFont.WhiteSmallishText()));
+            area.Add(new GuiElementTextButton(capi, s.CarveAutoThrottle ? Lang.T("ON") : Lang.T("OFF"),
+                CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
+                () => {
+                    s.CarveAutoThrottle = !s.CarveAutoThrottle;
+                    s.Save(capi); SetupDialog(); return true;
+                },
+                ElementBounds.Fixed(numX, y, 55, 28), EnumButtonStyle.Small));
+            y += ROW + 14;
+
             // === Apply hint ===
             area.Add(new GuiElementStaticText(capi,
-                "Changes apply on the next Start / Resume. Current run keeps its speed.",
+                Lang.T("Changes apply on the next Start / Resume. Current run keeps its speed."),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y, 560, 20),
                 CairoFont.WhiteDetailText().WithColor(new double[] { 0.75, 0.75, 0.55, 0.85 })));
+            y += 24;
+            return (int)y;
         }
 
         /// <summary>
@@ -1391,14 +2101,14 @@ namespace AutomaticChiselling
             // Track label
             var font = CairoFont.WhiteSmallishText().WithWeight(Cairo.FontWeight.Bold);
             if (highlight) font = font.WithColor(new double[] { 0.85, 1.0, 0.75, 1.0 });
-            area.Add(new GuiElementStaticText(capi, trackName + (highlight ? "  ← active" : ""),
+            area.Add(new GuiElementStaticText(capi, trackName + (highlight ? Lang.T("  ← active") : ""),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y, 300, 20),
                 font));
             y += 22;
 
             // Max ops
-            area.Add(new GuiElementStaticText(capi, "  Max ops per tick",
+            area.Add(new GuiElementStaticText(capi, Lang.T("  Max ops per tick"),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
@@ -1417,7 +2127,7 @@ namespace AutomaticChiselling
             y += ROW;
 
             // Initial ops
-            area.Add(new GuiElementStaticText(capi, "  Initial ops per tick",
+            area.Add(new GuiElementStaticText(capi, Lang.T("  Initial ops per tick"),
                 EnumTextOrientation.Left,
                 ElementBounds.Fixed(0, y + 6, labelW, 20),
                 CairoFont.WhiteSmallishText()));
@@ -1433,12 +2143,20 @@ namespace AutomaticChiselling
                 CairoFont.ButtonText(), CairoFont.ButtonPressedText(),
                 () => { setInitial(getInitial() + 1); ModSettings.Instance.Save(capi); SetupDialog(); return true; },
                 ElementBounds.Fixed(plusX, y, 32, 28), EnumButtonStyle.Small));
-            y += ROW;
+            // Trailing breathing room — Russian labels can wrap onto a second
+            // visual line at certain GUI scales, and the next section's
+            // header would otherwise butt right against the wrapped text.
+            y += ROW + 8;
         }
 
         private bool OnOpenFolder()
         {
-            try { System.Diagnostics.Process.Start("explorer.exe", ModPaths.Root); }
+            // Pixel Art tab → jump straight to the images drop folder; other tabs
+            // open the autochisel root.
+            string target = currentTab == TAB_PIXELART
+                ? GeneratorAssets.FolderPath("images")
+                : ModPaths.Root;
+            try { System.Diagnostics.Process.Start("explorer.exe", target); }
             catch { }
             return true;
         }
@@ -1450,8 +2168,18 @@ namespace AutomaticChiselling
             genStats = null;
             cachedGeneratorStorage = null;
 
-            if (selectedGenerator < 0 || selectedGenerator >= generators.Count) return;
-            var gen = generators[selectedGenerator];
+            var gen = CurrentGen;
+            if (gen == null) return;
+
+            // Param signature — drop stale color picks if anything that affects
+            // the palette changed (a new image, different palette size, ...).
+            string sig = gen.Name + "|" + string.Join(",",
+                generatorParams.Select(kv => kv.Key + "=" + (kv.Value?.ToString() ?? "")));
+            if (genPickedSignature != sig)
+            {
+                genPickedSignature = sig;
+                genPickedMapping = null;
+            }
 
             try
             {
@@ -1462,7 +2190,8 @@ namespace AutomaticChiselling
 
                 cachedGeneratorStorage = storage;
                 generatorPreview = ModelPreview.CreatePreviewTexture3D(
-                    capi, storage, 280, genPreviewYaw, genPreviewPitch);
+                    capi, storage, 280, genPreviewYaw, genPreviewPitch,
+                    BuildGenPaletteOverride(storage));
 
                 int ops = ChiselConveyor.CountChiselOperations(storage);
                 var dims = storage.GetModelDimensions();
@@ -1480,6 +2209,18 @@ namespace AutomaticChiselling
         }
 
         /// <summary>
+        /// Builds the palette override for the Generators preview from the
+        /// current color picks (if any). Returns null when nothing's picked,
+        /// which makes ModelPreview fall back to the .vox palette colors.
+        /// </summary>
+        private byte[][] BuildGenPaletteOverride(VoxelsStorage storage)
+        {
+            if (genPickedMapping == null || genPickedMapping.IsEmpty) return null;
+            return BlockColorPicker.BuildPaletteOverride(
+                capi, genPickedMapping, storage.UsedPaletteIndices);
+        }
+
+        /// <summary>
         /// Re-renders the Generators preview texture from the cached storage with
         /// the current yaw/pitch. Does NOT regenerate the shape — used while the
         /// user drags inside the preview box so rotation stays buttery.
@@ -1489,13 +2230,47 @@ namespace AutomaticChiselling
             if (cachedGeneratorStorage == null) return;
             generatorPreview?.Dispose();
             generatorPreview = ModelPreview.CreatePreviewTexture3D(
-                capi, cachedGeneratorStorage, 280, genPreviewYaw, genPreviewPitch);
+                capi, cachedGeneratorStorage, 280, genPreviewYaw, genPreviewPitch,
+                BuildGenPaletteOverride(cachedGeneratorStorage));
+        }
+
+        // --- Generators tab: color picker handlers ---
+
+        private void GenPickFromInventory()
+        {
+            if (cachedGeneratorStorage == null) return;
+            if (genPickedMapping == null) genPickedMapping = new MaterialMapping();
+            BlockColorPicker.AutoPick(capi, genPickedMapping,
+                cachedGeneratorStorage.UsedPaletteIndices,
+                cachedGeneratorStorage.Palette,
+                BlockColorPicker.InventoryBlocks(capi));
+            RebuildGeneratorTextureOnly();
+            SetupDialog();
+        }
+
+        private void GenPickFromAllBlocks()
+        {
+            if (cachedGeneratorStorage == null) return;
+            if (genPickedMapping == null) genPickedMapping = new MaterialMapping();
+            BlockColorPicker.AutoPick(capi, genPickedMapping,
+                cachedGeneratorStorage.UsedPaletteIndices,
+                cachedGeneratorStorage.Palette,
+                BlockColorPicker.AllGameBlocks(capi));
+            RebuildGeneratorTextureOnly();
+            SetupDialog();
+        }
+
+        private void GenResetPick()
+        {
+            genPickedMapping = null;
+            RebuildGeneratorTextureOnly();
+            SetupDialog();
         }
 
         private void OnGenerate()
         {
-            if (selectedGenerator < 0 || selectedGenerator >= generators.Count) return;
-            var gen = generators[selectedGenerator];
+            var gen = CurrentGen;
+            if (gen == null) return;
 
             try
             {
@@ -1506,32 +2281,54 @@ namespace AutomaticChiselling
                     return;
                 }
 
-                var storage = VoxelArrayConverter.FromShape(shape, gen.Name, gen.Name, generatorParams);
-                if (storage == null || storage.GetBlockCount() == 0)
+                // Always save the .vox so it's persistent. Refresh the Models tab
+                // listing so the new file appears next time it opens.
+                string savedFname = null;
+                try
                 {
-                    capi.ShowChatMessage("Generated shape is empty.");
+                    string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
+                    savedFname = $"{SanitizeFilename(gen.Name)}-{stamp}.vox";
+                    string path = SysPath.Combine(ModPaths.Models, savedFname);
+                    VoxFileWriter.Write(path, shape);
+
+                    // If the player auto-picked colors via the Generators tab buttons,
+                    // persist that mapping as a sidecar — same flow Copy mode uses.
+                    // Loading the model from Models tab later skips the manual
+                    // assignment dialog: colors arrive pre-mapped.
+                    if (gen.SupportsColorPicker
+                        && genPickedMapping != null && !genPickedMapping.IsEmpty)
+                    {
+                        string keyNoExt = savedFname.EndsWith(".vox", StringComparison.OrdinalIgnoreCase)
+                            ? savedFname.Substring(0, savedFname.Length - 4) : savedFname;
+                        RegisterMappingForFile(keyNoExt, genPickedMapping);
+                        capi.ShowChatMessage(
+                            $"[AutoChisel] Saved model: {savedFname} (with {genPickedMapping.AssignedCount} pre-mapped materials)");
+                    }
+                    else
+                    {
+                        capi.ShowChatMessage($"[AutoChisel] Saved model: {savedFname}");
+                    }
+                    NotifyModelSaved();
+                }
+                catch (Exception e)
+                {
+                    capi.ShowChatMessage($"[AutoChisel] Save failed: {e.Message}");
                     return;
                 }
 
-                // Optionally persist as .vox so it shows up in Models tab next time.
-                if (saveGeneratedToVox)
+                // SaveAndLoad: also hand the storage to the chisel flow and close
+                // the browser. Default Save just leaves the dialog open.
+                if (gen.Action == GeneratorAction.SaveAndLoad)
                 {
-                    try
+                    var storage = VoxelArrayConverter.FromShape(shape, gen.Name, gen.Name, generatorParams);
+                    if (storage == null || storage.GetBlockCount() == 0)
                     {
-                        string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-                        string fname = $"{SanitizeFilename(gen.Name)}-{stamp}.vox";
-                        string path = SysPath.Combine(ModPaths.Models, fname);
-                        VoxFileWriter.Write(path, shape);
-                        capi.ShowChatMessage($"[AutoChisel] Saved model: {fname}");
+                        capi.ShowChatMessage("Generated shape is empty.");
+                        return;
                     }
-                    catch (Exception e)
-                    {
-                        capi.ShowChatMessage($"[AutoChisel] Save failed: {e.Message}");
-                    }
+                    TryClose();
+                    onGeneratedModel?.Invoke(storage);
                 }
-
-                TryClose();
-                onGeneratedModel?.Invoke(storage);
             }
             catch (Exception e)
             {
@@ -1567,6 +2364,42 @@ namespace AutomaticChiselling
             return true;
         }
 
+        /// <summary>
+        /// Opens a read-only 3D preview window for the selected model. Used for
+        /// mono-color models that have no palette to assign — players still want
+        /// to inspect the shape before loading.
+        /// </summary>
+        private void OpenModelPreview(int index)
+        {
+            if (index < 0 || index >= models.Count) return;
+            var mi = models[index];
+            if (mi.LoadFailed) return;
+
+            VoxelsStorage previewStorage = null;
+            try
+            {
+                var s = new VoxelsStorage(mi.FileName);
+                if (s.GetBlockCount() > 0) previewStorage = s;
+            }
+            catch { }
+            if (previewStorage == null) return;
+
+            // Capture the model info so the in-preview Load button hands the
+            // right (filename, mapping) pair to the mod even after the user
+            // browses away from this row.
+            var captured = mi;
+            ModelPreviewDialog[] dlgRef = new ModelPreviewDialog[1];
+            var dlg = new ModelPreviewDialog(capi, mi.FileName, previewStorage,
+                onLoadRequested: () =>
+                {
+                    dlgRef[0]?.TryClose();
+                    TryClose();
+                    onModelSelected?.Invoke(captured.FileName, captured.MaterialMapping);
+                });
+            dlgRef[0] = dlg;
+            dlg.TryOpen();
+        }
+
         private void OpenMaterialAssignment(int index)
         {
             if (index < 0 || index >= models.Count) return;
@@ -1583,6 +2416,9 @@ namespace AutomaticChiselling
             }
             catch { }
 
+            // Captured locally so the load shortcut below can read the latest
+            // mapping after the user clicks any of the auto-pick / dropdown rows.
+            var captured = mi;
             var dlg = new MaterialAssignmentDialog(capi, mi.FileName, mi.UsedPaletteIndices,
                 mi.Palette, mi.MaterialMapping, updated =>
                 {
@@ -1590,8 +2426,37 @@ namespace AutomaticChiselling
                     // Persist across sessions — written to autochisel/material_mappings.json.
                     sessionMaterialMappings[mi.FileName] = updated.Clone();
                     SavePersistedMappings();
+
+                    // Recompute ops/time/chisel-steel — coloring REMOVE+ADD ops change
+                    // with the mapping, so the stats line must reflect the new totals.
+                    try
+                    {
+                        var s = new VoxelsStorage(mi.FileName);
+                        if (s.GetBlockCount() > 0)
+                        {
+                            s.MaterialMapping = updated.Clone();
+                            int newOps = ChiselConveyor.CountChiselOperations(s);
+                            mi.ChiselOps = newOps;
+                            mi.ChiselsNeeded = (float)Math.Ceiling(newOps / (double)CHISEL_DURABILITY * 10) / 10f;
+                            mi.TimeEstimateSP = FormatTime(ChiselConveyor.EstimateSeconds(capi, newOps));
+                        }
+                    }
+                    catch { }
+
                     needsRecompose = true; // refresh count in label
-                }, previewStorage);
+                }, previewStorage,
+                onLoadRequested: () =>
+                {
+                    // Mirror the Models-tab "Load" button: close everything and
+                    // hand the (possibly freshly-mapped) MaterialMapping to the
+                    // mod's selection handler.
+                    var dlgRef = openMaterialDialog;
+                    openMaterialDialog = null;
+                    dlgRef?.TryClose();
+                    TryClose();
+                    onModelSelected?.Invoke(captured.FileName, captured.MaterialMapping);
+                });
+            openMaterialDialog = dlg;
             dlg.TryOpen();
         }
 
@@ -1621,7 +2486,7 @@ namespace AutomaticChiselling
             // Render generator preview on Generators tab.
             // Anchor to genInsetBounds (NOT the scrolling gen-content container) so the
             // texture stays fixed when user scrolls the parameter list below it.
-            if (currentTab == 1 && generatorPreview != null && generatorPreview.TextureId != 0
+            if (IsGeneratorTab && generatorPreview != null && generatorPreview.TextureId != 0
                 && genPreviewBoxBounds != null)
             {
                 // Anchor directly to the preview box bounds so texture stays inside frame
@@ -1729,7 +2594,7 @@ namespace AutomaticChiselling
                 args.Handled = true;
                 return;
             }
-            if (currentTab == 1 && genPreviewBoxBounds != null && IsInside(genPreviewBoxBounds, args.X, args.Y))
+            if (IsGeneratorTab && genPreviewBoxBounds != null && IsInside(genPreviewBoxBounds, args.X, args.Y))
             {
                 genDragging = true;
                 genDragStartX = args.X;
@@ -1799,6 +2664,43 @@ namespace AutomaticChiselling
                 args.Handled = true;
                 return;
             }
+
+            // Hit-test the 2D model preview thumbnails BEFORE base.OnMouseUp:
+            // the scroll container otherwise marks the click as handled and
+            // our test never fires. Same coords as the OnRenderGUI render path.
+            if (currentTab == 0 && IsOpened() && SingleComposer != null
+                && insetClipBounds != null)
+            {
+                var sc = SingleComposer.GetContainer("scroll-content");
+                if (sc != null)
+                {
+                    double clipY  = insetClipBounds.absY;
+                    double clipH  = insetClipBounds.OuterHeight;
+                    double pvSize = GuiElement.scaled(ROW_H - 14);
+                    double pvX    = sc.Bounds.absX + GuiElement.scaled(7);
+
+                    for (int i = 0; i < models.Count; i++)
+                    {
+                        // Mirror button gating: skip still-loading and broken rows
+                        if (!models[i].StatsLoaded || models[i].LoadFailed) continue;
+
+                        double rowY = sc.Bounds.absY
+                                      + GuiElement.scaled(rowsStartYOffset)
+                                      + i * GuiElement.scaled(ROW_H);
+                        double pvY = rowY + GuiElement.scaled(7);
+                        if (pvY + pvSize < clipY || pvY > clipY + clipH) continue;
+
+                        if (args.X >= pvX && args.X < pvX + pvSize
+                            && args.Y >= pvY && args.Y < pvY + pvSize)
+                        {
+                            OpenMaterialAssignment(i);
+                            args.Handled = true;
+                            return;
+                        }
+                    }
+                }
+            }
+
             base.OnMouseUp(args);
         }
 
@@ -1814,12 +2716,33 @@ namespace AutomaticChiselling
                 && y >= b.absY && y < b.absY + b.OuterHeight;
         }
 
+        // Discrete steps for the Palette-colors stepper. Mostly powers of two —
+        // each step makes a clearly visible difference. 254 caps the .vox palette
+        // (slot 255 reserved for default gray, slot 0 for empty).
+        private static readonly int[] PALETTE_STEPS =
+            { 4, 6, 8, 12, 16, 24, 32, 48, 64, 96, 128, 192, 254 };
+
+        private static int StepPaletteColors(int current, int dir)
+        {
+            // Find current's index, or the nearest step if current came from
+            // outside the table (e.g. saved settings from an older version).
+            int idx = 0;
+            int bestDelta = Math.Abs(PALETTE_STEPS[0] - current);
+            for (int i = 1; i < PALETTE_STEPS.Length; i++)
+            {
+                int d = Math.Abs(PALETTE_STEPS[i] - current);
+                if (d < bestDelta) { bestDelta = d; idx = i; }
+            }
+            int next = Math.Clamp(idx + dir, 0, PALETTE_STEPS.Length - 1);
+            return PALETTE_STEPS[next];
+        }
+
         /// <summary>
         /// Trim long file names so they don't overflow their text bounds and
         /// run under adjacent buttons. Keeps the first <paramref name="maxChars"/>
         /// characters and appends "...".
         /// </summary>
-        private static string TruncateName(string name, int maxChars = 15)
+        private static string TruncateName(string name, int maxChars = 12)
         {
             if (string.IsNullOrEmpty(name) || name.Length <= maxChars) return name;
             if (maxChars <= 3) return new string('.', maxChars);

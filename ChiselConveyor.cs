@@ -86,16 +86,68 @@ namespace AutomaticChiselling
         private long tickerID;
         private bool activeChiseling = false;
         private int lastReportedProgress = -1;
-        private long lastReminder = 0;
         private BlockPos lastChiseledBlock = null;
         private long lastSentMs = 0;
         private const long SERVER_LAG_THRESHOLD_MS = 500;
+
+        // Player-reach guard: VS server enforces a picking range (~4.5 blocks by default).
+        // Packets sent for blocks outside that range are silently dropped server-side, but
+        // the client conveyor would still mark them "done" and progress would diverge from
+        // the world. We refuse to send ops when the next target block is too far and fire
+        // the OnReachStateChanged event so the HUD can show / hide a friendly warning.
+        private bool reachBlocked = false;
+        private const float REACH_TOLERANCE = 0.5f; // matches VS's "+0.5" used in pos checks
+
+        /// <summary>True while the conveyor is paused because the player walked out of range.</summary>
+        public bool ReachBlocked => reachBlocked;
+        public event Action<bool> OnReachStateChanged;
+
+        // "Chisel not in active hand" state — fires once on transition so the HUD can
+        // show / hide a single badge instead of spamming chat every tick.
+        private bool chiselMissing = false;
+        public event Action<bool> OnChiselMissingChanged;
+
+        // "Need block X in inventory" — fires with the missing block's display name on
+        // change. Pass null to clear. Same anti-spam rationale as the chisel event.
+        private string lastMissingMaterialName = null;
+        public event Action<string> OnMaterialMissingChanged;
+
+        // "Cursor is busy — drop what you're holding" badge. Fires once on
+        // transition. The conveyor uses the mouse slot to ferry materials
+        // into AddMaterial; if it's occupied (player picked up an item, etc.)
+        // the conveyor silently froze before — now surfaces the cause.
+        private bool mouseBusy = false;
+        public event Action<bool> OnMouseBusyChanged;
+        private void SetMouseBusy(bool busy)
+        {
+            if (mouseBusy == busy) return;
+            mouseBusy = busy;
+            OnMouseBusyChanged?.Invoke(busy);
+        }
 
         // Adaptive speed
         private int opsPerTick = 1;
         private int maxOpsPerTick = 8;
         private int successStreak = 0;
         private bool adaptiveSpeed = true;
+
+        // --- (A) Goal geometry cache ----------------------------------------
+        // Captured once per run so the ADD facing picker can read the TARGET
+        // shape directly instead of the lagging client block-entity cache. We
+        // know the goal exactly, so we can always pick a facing whose source
+        // neighbour is solid at send time (only the just-removed voxel is ever
+        // transiently empty), making ADDs land on the first try with no
+        // lag-sensitive guessing.
+        private Dictionary<BlockPos, VoxelBlockData> goalBlocksCache;
+
+        // --- (C) Incremental verification scope -----------------------------
+        // Blocks we actually sent ops to. The post-run verification only needs
+        // to re-read THESE (a block we never touched can't have drifted), and
+        // each retry narrows further to just the blocks that still showed a
+        // diff — replacing the old "re-scan every block in the model, every
+        // pass" with a dirty-set sweep.
+        private readonly HashSet<BlockPos> touchedBlocks = new HashSet<BlockPos>();
+        private HashSet<BlockPos> verifyScope;
 
         /// <summary>
         /// Reads ModSettings and applies them to the conveyor's speed state.
@@ -110,6 +162,21 @@ namespace AutomaticChiselling
             bool sp = capi.IsSinglePlayer;
             maxOpsPerTick = sp ? s.MaxOpsPerTickSP : s.MaxOpsPerTickMP;
             int initial  = sp ? s.InitialOpsPerTickSP : s.InitialOpsPerTickMP;
+
+            // Carve mode is structurally fragile compared to normal mode: every
+            // model voxel needs a REMOVE+ADD pair (2× the packets) AND each ADD
+            // requires its source voxel — one step in the facing direction — to
+            // be solid. A single dropped ADD can cascade into adjacent ADDs
+            // failing because their source voxel is empty. Halving the rate
+            // keeps far fewer packets in flight at once so the server processes
+            // them in order with breathing room — drops near-zero in practice.
+            // Player can opt out via Settings → "Auto-throttle carve mode".
+            if (PreserveSurroundings && s.CarveAutoThrottle)
+            {
+                maxOpsPerTick = Math.Max(1, maxOpsPerTick / 2);
+                initial       = Math.Max(1, initial       / 2);
+            }
+
             opsPerTick = Math.Min(initial, maxOpsPerTick);
         }
 
@@ -118,8 +185,13 @@ namespace AutomaticChiselling
         private int lastToolMode = -1;
 
         // Multi-color state — computed at StartConveyor based on MaterialMapping.
-        // Maps palette index → materialIdx (position in BlockEntityChisel.MaterialIds).
+        // Global map (kept for compatibility); per-block maps are the authoritative source.
         private Dictionary<byte, byte> paletteToMaterialIdx = new Dictionary<byte, byte>();
+        // Per-block palette index → materialIdx maps.
+        // Each chisel block only registers the colors it actually contains, so there are
+        // no "extra" material slots and the ordering is always deterministic.
+        private Dictionary<BlockPos, Dictionary<byte, byte>> blockPaletteToMatIdx
+            = new Dictionary<BlockPos, Dictionary<byte, byte>>();
         // Which chisel blocks have had all non-base materials added.
         private HashSet<BlockPos> materialsInitialized = new HashSet<BlockPos>();
 
@@ -138,6 +210,84 @@ namespace AutomaticChiselling
         public event Action<float> OnProgressChanged;
         public event Action OnCompleted;
         // Events for HUD
+
+        /// <summary>
+        /// When true, the conveyor switches to "carve into existing block" mode:
+        ///   - Phase 1 (break envelope cells not in model) is skipped entirely.
+        ///   - Phase 2 builds ADD-only ops — every model voxel is added on top
+        ///     of the existing block's material. Non-model voxels in the chisel
+        ///     block stay as the existing material (no REMOVE ops are emitted).
+        /// Use case: inscribing a small sculpture INTO a stone wall while
+        /// leaving the rest of the wall intact.
+        ///
+        /// For mono-colour models the active hotbar block is automatically used
+        /// as the carving material — see <see cref="carveMonoMapping"/>.
+        /// </summary>
+        public bool PreserveSurroundings { get; set; } = false;
+
+        /// <summary>
+        /// In carve mode + mono-colour: a synthetic palette → active-hotbar-block
+        /// mapping used for the duration of the run. Pulled into
+        /// <see cref="ActiveMapping"/> so the rest of the pipeline (palette
+        /// resolution, material slot allocation, ADD packet sending) treats
+        /// the carve material like any normal coloured-model material, with
+        /// no special-casing downstream. Reset to null on Stop so the model's
+        /// real (empty) MaterialMapping isn't accidentally persisted.
+        /// </summary>
+        private MaterialMapping carveMonoMapping;
+
+        /// <summary>
+        /// The effective material mapping for this conveyor run. Returns the
+        /// synthesised carve-mono mapping when in carve-mode + mono-colour;
+        /// otherwise the model's own mapping. Read-only — callers must never
+        /// mutate this through the property.
+        /// </summary>
+        private MaterialMapping ActiveMapping
+            => carveMonoMapping ?? myVox?.MaterialMapping;
+
+        // After the main queue empties we run a verification pass: walk every
+        // model chisel block, diff its real voxel state against the goal, and
+        // emit corrective REMOVE/ADD ops for anything the server dropped along
+        // the way (random gaps on busy MP servers). Capped at MAX_VERIFY_PASSES
+        // so a server that's silently rejecting all packets doesn't trap us in
+        // a loop.
+        private int verificationAttempts = 0;
+        private const int MAX_VERIFY_PASSES = 8;
+        // Gap count measured by the PREVIOUS verification pass. Used to bail out
+        // early: if a corrective pass didn't actually shrink the diff, the
+        // remaining mismatches are ones the server keeps rejecting and burning
+        // through all MAX_VERIFY_PASSES (each paying a delayMs wait + full
+        // rescan) just stalls the player for nothing. Reset per run.
+        private int lastVerifyGapCount = int.MaxValue;
+
+        // --- Settle phase ---------------------------------------------------
+        // The conveyor sends ops FAR faster than the server applies them: the
+        // integrated singleplayer server's block-tick thread is the bottleneck
+        // (a flood shows up as the vanilla "host not responding / server
+        // overloaded" popup). So when the client queue drains, the *world* is
+        // not done yet — thousands of our ops are still queued server-side, and
+        // the client BlockEntity cache only reflects what the server already
+        // applied. If we verify immediately we see almost the whole model as
+        // "wrong" (e.g. 42k voxels) and re-send it on top of the still-draining
+        // server → 5-minute grind + disconnect. Instead we SETTLE: poll the gap
+        // while sending nothing; as the server catches up the gap shrinks; once
+        // it stops shrinking the residual is the genuine set of dropped ops,
+        // which is then corrected. In singleplayer (reliable in-process
+        // delivery) the residual is typically zero — no re-chisel at all.
+        private int settlePolls;
+        private int lastSettleGap;
+        private int settleNoDropStreak;
+        private const int SETTLE_PLATEAU_LIMIT = 3;  // consecutive no-shrink polls ⇒ server done
+        private const int MAX_SETTLE_POLLS = 1200;   // absolute safety cap (~14 min @ 700 ms)
+
+        // Set true while RunVerificationPass is dispatching corrective ops.
+        // Used by SendChiselPacket to switch to "smart facing" — read the
+        // chisel BE's current voxel state and pick a facing whose SOURCE
+        // voxel is solid, not the hard-coded UP/DOWN that the main run uses.
+        // Smart facing only makes sense at verification time because the
+        // client BE cache lags the server; during the main run it's already
+        // out-of-date relative to the server's view.
+        private bool inVerificationPhase = false;
 
         public ChiselConveyor(ICoreClientAPI clientApi, VoxelsStorage storage)
         {
@@ -216,9 +366,10 @@ namespace AutomaticChiselling
                 while (mapped.Contains(baseIdx) && baseIdx > 0) baseIdx--;
             }
 
+            byte[][] palette = storage.Palette;
             foreach (var kvp in voxelBlocks)
             {
-                ComputeBlockOps(kvp.Key, kvp.Value, ops, deferred, baseIdx, mapped);
+                ComputeBlockOps(kvp.Key, kvp.Value, ops, deferred, baseIdx, mapped, palette);
             }
 
             return ops.Count + deferred.Count;
@@ -228,7 +379,30 @@ namespace AutomaticChiselling
 
         public void StartConveyor()
         {
+            verificationAttempts = 0;
+            lastVerifyGapCount = int.MaxValue;
+            SetupCarveMonoMappingIfNeeded();
+
+            confirmedChiselBlocks.Clear();
+            materialsInitialized.Clear();
+            needsMaterialReinit.Clear();
+
+            // CRITICAL ORDER: BuildPaletteToMaterialIdxMap must run BEFORE
+            // BuildOperationQueue. The queue builder uses the diff path
+            // (variant 3) for blocks that are already chisel blocks in the
+            // world, and that path looks up <see cref="blockPaletteToMatIdx"/>
+            // to decide whether a voxel's current material matches the goal.
+            // With the old order (queue first, map after) the diff would
+            // fall back to "presence only" and re-emit colouring ops for
+            // already-correct voxels — defeating the whole point.
+            BuildPaletteToMaterialIdxMap();
             BuildOperationQueue();
+
+            // (A/C) Capture goal geometry for facing + verification scope.
+            goalBlocksCache = myVox.GetVoxelBlocks();
+            touchedBlocks.Clear();
+            verifyScope = null;
+
             activeChiseling = true;
             isBreakingPhase = blocksToBreak.Count > 0;
             breakIndex = 0;
@@ -240,14 +414,21 @@ namespace AutomaticChiselling
             // Speed init — prefer user settings, fall back to SP/MP defaults.
             ApplySpeedSettings();
             successStreak = 0;
-            confirmedChiselBlocks.Clear();
-            materialsInitialized.Clear();
             lastToolMode = -1;
-
-            BuildPaletteToMaterialIdxMap();
 
             sessionStartTimeMs = capi.ElapsedMilliseconds;
             sessionStartOps = 0;
+
+            // Variant 3 short-circuit: when both phases produced no ops the
+            // world already matches the model. No tick listener, no chisel
+            // wear, no verification — re-running an identical model is a true
+            // no-op. ModelingMod's "TotalOperations == 0" check in OnHudStart
+            // shows the "Model already complete" pill to the player.
+            if (blocksToBreak.Count == 0 && operationQueue.Count == 0)
+            {
+                activeChiseling = false;
+                return;
+            }
 
             int tickMs = capi.IsSinglePlayer ? 25 : 100;
             tickerID = capi.World.RegisterGameTickListener(ProcessTick, tickMs);
@@ -269,21 +450,96 @@ namespace AutomaticChiselling
         private void BuildPaletteToMaterialIdxMap()
         {
             paletteToMaterialIdx.Clear();
-            if (myVox?.MaterialMapping == null || myVox.MaterialMapping.IsEmpty) return;
-            if (myVox.UsedPaletteIndices == null) return;
+            blockPaletteToMatIdx.Clear();
 
-            byte matIdx = 1;  // 0 reserved for base (placed block)
-            foreach (byte paletteIdx in myVox.UsedPaletteIndices)
+            var mapping = ActiveMapping;
+            if (mapping == null || mapping.IsEmpty) return;
+
+            // Build PER-BLOCK maps: only the colors actually present in each chisel block
+            // are registered as materials for that block. This prevents "extra colors" from
+            // being added to blocks that don't use them, and ensures slot indices are
+            // consistent regardless of what materials the block already contains.
+            //
+            // CRITICAL: when a block has more distinct mapped colours than will fit in
+            // MaterialIds (16 slots = 1 base + 15 extras), we MUST pick the same top-15
+            // colours that AppendColoringOps will pick when emitting REMOVE+ADD pairs —
+            // otherwise some voxels get ADD ops targeting unregistered slots (which the
+            // server rejects, leaving voxels as base material). Hence both functions
+            // use TOP-15-BY-USAGE, with palette-index ascending as a deterministic
+            // tiebreaker for equal-usage colours.
+            var voxelBlocks = myVox.GetVoxelBlocks();
+            foreach (var kvp in voxelBlocks)
             {
-                if (!myVox.MaterialMapping.Assignments.ContainsKey(paletteIdx)) continue;
-                paletteToMaterialIdx[paletteIdx] = matIdx++;
-                if (matIdx >= VoxelsStorage.MaxMaterialsPerBlock) break;
+                var goalData = kvp.Value;
+                // Count voxels per mapped colour
+                var counts = new Dictionary<byte, int>();
+                for (int x = 0; x < 16; x++)
+                    for (int y = 0; y < 16; y++)
+                        for (int z = 0; z < 16; z++)
+                        {
+                            if (!goalData.Voxels[x, y, z]) continue;
+                            byte idx = goalData.MaterialIndex[x, y, z];
+                            if (!mapping.Assignments.ContainsKey(idx)) continue;
+                            if (!counts.TryGetValue(idx, out int c)) c = 0;
+                            counts[idx] = c + 1;
+                        }
+                if (counts.Count == 0) continue;
+
+                // Sort: usage desc → most-used colours register first, so even if
+                // we're under the limit the slot order remains predictable for
+                // matching against AppendColoringOps's allowedColors.
+                var ordered = new List<KeyValuePair<byte, int>>(counts);
+                ordered.Sort((a, b) =>
+                {
+                    int byUsage = b.Value.CompareTo(a.Value);
+                    if (byUsage != 0) return byUsage;
+                    return a.Key.CompareTo(b.Key); // tiebreaker: palette idx asc
+                });
+
+                var blockMap = new Dictionary<byte, byte>();
+                byte matIdx = 1; // 0 reserved for the base (placed) block
+                foreach (var pair in ordered)
+                {
+                    blockMap[pair.Key] = matIdx++;
+                    if (matIdx >= VoxelsStorage.MaxMaterialsPerBlock) break;
+                }
+                blockPaletteToMatIdx[kvp.Key] = blockMap;
+            }
+
+            // Build legacy global map from UsedPaletteIndices (used only for the
+            // CheckAndFixPartialBlock guard; coloring ops use per-block maps).
+            if (myVox.UsedPaletteIndices != null)
+            {
+                byte gIdx = 1;
+                foreach (byte paletteIdx in myVox.UsedPaletteIndices)
+                {
+                    if (!mapping.Assignments.ContainsKey(paletteIdx)) continue;
+                    paletteToMaterialIdx[paletteIdx] = gIdx++;
+                    if (gIdx >= VoxelsStorage.MaxMaterialsPerBlock) break;
+                }
             }
         }
 
         public void ResumeFromIndex(int savedIndex)
         {
+            verificationAttempts = 0;
+            lastVerifyGapCount = int.MaxValue;
+            SetupCarveMonoMappingIfNeeded();
+
+            confirmedChiselBlocks.Clear();
+            materialsInitialized.Clear();
+            needsMaterialReinit.Clear();
+
+            // Same ordering rule as StartConveyor — palette → matIdx map
+            // first, so BuildOperationQueue's diff path can use it.
+            BuildPaletteToMaterialIdxMap();
             BuildOperationQueue();
+
+            // (A/C) Capture goal geometry for facing + verification scope.
+            goalBlocksCache = myVox.GetVoxelBlocks();
+            touchedBlocks.Clear();
+            verifyScope = null;
+
             activeChiseling = true;
 
             // Start from beginning — FilterCompletedOperations will skip
@@ -299,23 +555,26 @@ namespace AutomaticChiselling
             lastSentMs = 0;
 
             // Filter out operations that are already done in the world (crash recovery)
-            int filtered = FilterCompletedOperations();
-            if (filtered > 0)
-            {
-                capi.ShowChatMessage($"Skipped {filtered} already-completed operations.");
-            }
+            // Filter pre-completed ops on resume; no chat noise — the progress bar
+            // jumps forward visibly and that's enough feedback for the player.
+            FilterCompletedOperations();
 
             // Speed init — prefer user settings, fall back to SP/MP defaults.
             ApplySpeedSettings();
             successStreak = 0;
-            confirmedChiselBlocks.Clear();
-            materialsInitialized.Clear();
             lastToolMode = -1;
-
-            BuildPaletteToMaterialIdxMap();
 
             sessionStartTimeMs = capi.ElapsedMilliseconds;
             sessionStartOps = CompletedOperations;
+
+            // Variant 3: same short-circuit as StartConveyor. Picks up the
+            // case where the player chiseled the model by hand between
+            // sessions and resumes a now-completed save.
+            if (blocksToBreak.Count == 0 && operationQueue.Count == 0)
+            {
+                activeChiseling = false;
+                return;
+            }
 
             int tickMs = capi.IsSinglePlayer ? 25 : 100;
             tickerID = capi.World.RegisterGameTickListener(ProcessTick, tickMs);
@@ -325,6 +584,11 @@ namespace AutomaticChiselling
         public void PauseConveyor()
         {
             capi.World.UnregisterGameTickListener(tickerID);
+            // Clear the lag-protection timestamp — without this, a long
+            // pause makes (now - lastSentMs) huge, and the very first tick
+            // after Resume falls into the SERVER_LAG_THRESHOLD_MS branch
+            // forever. See the matching note in ProcessTick.
+            lastSentMs = 0;
             SaveProgress();
         }
 
@@ -332,6 +596,23 @@ namespace AutomaticChiselling
         {
             int tickMs = capi.IsSinglePlayer ? 25 : 100;
             tickerID = capi.World.RegisterGameTickListener(ProcessTick, tickMs);
+
+            // Belt-and-braces: even if PauseConveyor wasn't called (e.g. a
+            // resume kicked off without an explicit pause), make sure the
+            // lag-protection guard doesn't fire on the first tick because of
+            // a pre-pause-era timestamp.
+            lastSentMs = 0;
+
+            // Force the next ReportProgress to fire so the HUD picks up the
+            // current state immediately. Without this, the int-dedupe in
+            // ReportProgress would skip firing because lastReportedProgress
+            // still holds the pre-pause value — and the HUD (whose `progress`
+            // field was reset to 0 by ShowChiseling in older builds) would
+            // sit at 0% until enough chisel ops succeed to bump the rounded
+            // percent by one. On a reach-blocked resume nothing would fire
+            // at all and the bar stayed empty.
+            lastReportedProgress = -1;
+            OnProgressChanged?.Invoke(ProgressPercent);
         }
 
         public void StopConveyor()
@@ -339,14 +620,61 @@ namespace AutomaticChiselling
             activeChiseling = false;
             capi.World.UnregisterGameTickListener(tickerID);
             DeleteProgressFile();
+            // Drop the carve-mono synthetic mapping so a future Resume (with a
+            // different hotbar block) re-synthesises against the current state.
+            carveMonoMapping = null;
         }
 
         // ====================================================================
         // ChiselWiz-style algorithm: Hierarchical brush sweep (8 → 4 → 2 → 1)
         // ====================================================================
 
+        /// <summary>
+        /// Carve mode + mono-colour models need a "carving material" — the
+        /// active hotbar block is the natural choice (matches the user's
+        /// intuition: "the block I'm holding is what I'm inscribing with").
+        /// We synthesise a temporary <see cref="MaterialMapping"/> that maps
+        /// every used palette index to that block, so the downstream pipeline
+        /// can treat the run as if it were a normal coloured-model run with
+        /// one slot. No-op when carve mode is off, when the model already
+        /// has a real mapping, or when the active slot doesn't hold a block.
+        /// </summary>
+        private void SetupCarveMonoMappingIfNeeded()
+        {
+            carveMonoMapping = null;
+            if (!PreserveSurroundings) return;
+            if (myVox?.MaterialMapping != null && !myVox.MaterialMapping.IsEmpty) return;
+
+            // Walk the active hotbar slot — must hold a chisellable block. We
+            // skip the chisel itself (it's a tool, not a material) and let the
+            // player override with whatever block they want as the inlay.
+            var slot = capi.World.Player?.InventoryManager?.ActiveHotbarSlot;
+            var stack = slot?.Itemstack;
+            var block = stack?.Block;
+            if (block == null || block.BlockId == 0 || block.Code == null) return;
+            // Avoid using the chisel as the "material" — it's not a placeable
+            // block and the AddMaterial path would silently no-op.
+            if (stack.Collectible is ItemChisel) return;
+
+            var synth = new MaterialMapping();
+            if (myVox.UsedPaletteIndices == null) return;
+            var loc = block.Code.Clone();
+            foreach (byte pIdx in myVox.UsedPaletteIndices)
+            {
+                synth.Assign(pIdx, loc);
+            }
+            if (synth.IsEmpty) return;
+            carveMonoMapping = synth;
+        }
+
         private void BuildOperationQueue()
         {
+            if (PreserveSurroundings)
+            {
+                BuildOperationQueueCarve();
+                return;
+            }
+
             operationQueue = new List<ChiselOperation>();
             deferredOps = new List<ChiselOperation>();
             blocksToBreak = new List<BlockPos>();
@@ -354,7 +682,9 @@ namespace AutomaticChiselling
             var voxelBlocks = myVox.GetVoxelBlocks();
             var requiredSet = new HashSet<BlockPos>(voxelBlocks.Keys);
 
-            // Phase 1: Find blocks to break (in bounding box but NOT in model)
+            // Phase 1: Find blocks to break (in bounding box but NOT in model).
+            // Carve mode never reaches here — it's handled by BuildOperationQueueCarve
+            // which leaves blocksToBreak empty.
             var dimensionBlocks = myVox.GetDimensionsBlocksList();
             foreach (var pos in dimensionBlocks)
             {
@@ -397,14 +727,101 @@ namespace AutomaticChiselling
                 while (mapped.Contains(baseIdx) && baseIdx > 0) baseIdx--;
             }
 
+            byte[][] palette = myVox.Palette;
             foreach (var kvp in sortedBlocks)
             {
-                ComputeBlockOps(kvp.Key, kvp.Value, operationQueue, deferredOps, baseIdx, mapped);
+                // Variant 3: if the world position is already a chisel block,
+                // diff its current voxel state against the goal and emit ONLY
+                // the corrective REMOVE/ADD ops needed to converge. Re-running
+                // an identical model is a no-op; minor edits cost a handful of
+                // ops instead of a full rebuild — and the chisel item doesn't
+                // burn durability replaying already-completed work.
+                //
+                // Same algorithm is used for the post-run verification pass
+                // (see BuildCorrectiveOps → AppendDiffOpsForBlock), so the
+                // "skip done work at start" and "catch dropped packets at end"
+                // share one source of truth.
+                var existing = capi.World.BlockAccessor.GetBlockEntity(kvp.Key)
+                    as BlockEntityMicroBlock;
+                if (existing != null)
+                {
+                    AppendDiffOpsForBlock(kvp.Key, kvp.Value, existing, palette, operationQueue);
+                }
+                else
+                {
+                    ComputeBlockOps(kvp.Key, kvp.Value, operationQueue, deferredOps, baseIdx, mapped, palette);
+                }
             }
 
             // Append deferred operations (single-voxel removes delayed to preserve block existence)
             operationQueue.AddRange(deferredOps);
             deferredOps = null;
+        }
+
+        /// <summary>
+        /// Carve-mode queue builder. For each model voxel emits a REMOVE
+        /// immediately followed by an ADD with the voxel's carving material.
+        /// Plain ADD-only ops don't work — vanilla ChiselMode.Apply rejects
+        /// adds whose TARGET voxel is already occupied, and in carve mode
+        /// every voxel starts full of the base material (the existing block).
+        /// The REMOVE empties the slot, the very next ADD fills it with the
+        /// carving material. Non-model voxels are never touched, so the
+        /// surrounding base material stays exactly as it was.
+        ///
+        /// Sweep order (Y → X → Z, model voxel only) is intentional: when an
+        /// ADD's source voxel must be solid (it sits one step in the facing
+        /// direction from the target), the source is ALWAYS solid because
+        /// either we haven't touched it yet (base material) or we just
+        /// finished filling it (carving material).
+        ///
+        /// Mono-colour models use <see cref="carveMonoMapping"/> (synthesised
+        /// from the active hotbar block in <see cref="SetupCarveMonoMappingIfNeeded"/>),
+        /// so every model voxel resolves to that block. Without a usable
+        /// active hotbar block ResolveAddMatIdx returns 0 (= base slot),
+        /// the ADD effectively re-paints with base material, and the net
+        /// result is a no-op — the model "doesn't carve into anything" and
+        /// the player sees no visible change, which is the natural feedback.
+        /// </summary>
+        private void BuildOperationQueueCarve()
+        {
+            operationQueue = new List<ChiselOperation>();
+            deferredOps = new List<ChiselOperation>();
+            blocksToBreak = new List<BlockPos>(); // carve mode never breaks
+
+            var voxelBlocks = myVox.GetVoxelBlocks();
+
+            // Same sort as the normal path — bottom-up, then X, then Z — so
+            // the visual progress flows layer by layer AND every ADD's source
+            // voxel (one step in the facing direction) is guaranteed solid
+            // (untouched base material, or already-replaced carving material).
+            var sortedBlocks = voxelBlocks
+                .OrderBy(kvp => kvp.Key.Y)
+                .ThenBy(kvp => kvp.Key.X)
+                .ThenBy(kvp => kvp.Key.Z);
+
+            foreach (var kvp in sortedBlocks)
+            {
+                var blockPos = kvp.Key;
+                var data = kvp.Value;
+                for (int x = 0; x < 16; x++)
+                    for (int y = 0; y < 16; y++)
+                        for (int z = 0; z < 16; z++)
+                        {
+                            if (!data.Voxels[x, y, z]) continue;
+                            byte palette = data.MaterialIndex[x, y, z];
+
+                            // REMOVE the base voxel sitting at this position.
+                            // PaletteIdx is irrelevant for REMOVE — the server
+                            // reads only the position + isRemove flag.
+                            operationQueue.Add(new ChiselOperation(
+                                blockPos, x, y, z, 1, isRemove: true, paletteIdx: 0));
+                            // ADD with the carving material's palette index.
+                            // The actual slot in chisel.MaterialIds is resolved
+                            // at send time by ResolveAddMatIdx.
+                            operationQueue.Add(new ChiselOperation(
+                                blockPos, x, y, z, 1, isRemove: false, paletteIdx: palette));
+                        }
+            }
         }
 
         /// <summary>
@@ -529,7 +946,8 @@ namespace AutomaticChiselling
 
         private static void ComputeBlockOps(BlockPos blockPos, VoxelBlockData goalData,
             List<ChiselOperation> ops, List<ChiselOperation> deferred,
-            byte baseIdx = 0, HashSet<byte> mappedIndices = null)
+            byte baseIdx = 0, HashSet<byte> mappedIndices = null,
+            byte[][] palette = null)
         {
             // Working copy: tracks what's been "processed" so far
             // Start with all 4096 voxels filled (solid block), goal = model voxels
@@ -544,7 +962,7 @@ namespace AutomaticChiselling
             if (goalVoxelCount == 4096)
             {
                 // Full block — add coloring if needed
-                AppendColoringOps(blockPos, goalData, ops, baseIdx, mappedIndices);
+                AppendColoringOps(blockPos, goalData, ops, baseIdx, mappedIndices, palette);
                 return;
             }
             if (goalVoxelCount == 0) return;     // Should not happen (filtered earlier)
@@ -570,7 +988,7 @@ namespace AutomaticChiselling
             }
 
             // After REMOVE-based carving, add coloring ops for voxels that should be a specific color
-            AppendColoringOps(blockPos, goalData, ops, baseIdx, mappedIndices);
+            AppendColoringOps(blockPos, goalData, ops, baseIdx, mappedIndices, palette);
         }
 
         /// <summary>
@@ -584,7 +1002,8 @@ namespace AutomaticChiselling
         /// unknown materialIdx, leaving REMOVE-only effect that can destroy the chisel block.
         /// </summary>
         private static void AppendColoringOps(BlockPos blockPos, VoxelBlockData goalData,
-            List<ChiselOperation> ops, byte baseIdx, HashSet<byte> mappedIndices)
+            List<ChiselOperation> ops, byte baseIdx, HashSet<byte> mappedIndices,
+            byte[][] palette)
         {
             if (mappedIndices == null || mappedIndices.Count == 0) return;
 
@@ -601,11 +1020,16 @@ namespace AutomaticChiselling
                     }
 
             // Per-block VS limit: base + (MaxMaterialsPerBlock-1) extras = 16 slots total.
-            // If exceeded, drop the least-used colors.
+            // If exceeded we used to DROP the least-used colours, leaving their
+            // voxels as base material — which produced deterministic "gaps" at
+            // identical positions every run. Now we keep the top-15 by usage
+            // and REMAP each dropped colour to its perceptually-closest
+            // allowed colour (smaller visual loss, no holes).
             var allowedColors = blockColors;
+            Dictionary<byte, byte> remap = null;
             if (blockColors.Count >= VoxelsStorage.MaxMaterialsPerBlock)
             {
-                // Count voxels per color, keep top (Max-1)
+                // Count voxels per color
                 var counts = new Dictionary<byte, int>();
                 for (int x = 0; x < 16; x++)
                     for (int y = 0; y < 16; y++)
@@ -619,11 +1043,33 @@ namespace AutomaticChiselling
                                 counts[tgt]++;
                             }
                         }
+                // Same sort order as BuildPaletteToMaterialIdxMap so the two
+                // pickings agree on which 15 colours survive the cull. If the
+                // sets diverged, voxels could get ADD ops for materials that
+                // were never registered in the chisel block's MaterialIds —
+                // exactly the deterministic-gap bug this whole block fixes.
                 var sorted = new List<KeyValuePair<byte, int>>(counts);
-                sorted.Sort((a, b) => b.Value.CompareTo(a.Value));
+                sorted.Sort((a, b) =>
+                {
+                    int byUsage = b.Value.CompareTo(a.Value);
+                    if (byUsage != 0) return byUsage;
+                    return a.Key.CompareTo(b.Key); // tiebreaker: palette idx asc
+                });
                 allowedColors = new HashSet<byte>();
                 for (int i = 0; i < sorted.Count && allowedColors.Count < VoxelsStorage.MaxMaterialsPerBlock - 1; i++)
                     allowedColors.Add(sorted[i].Key);
+
+                // Build the dropped → closest-allowed remap. Without a
+                // palette we can't compute colour distances, so we fall back
+                // to "remap to first allowed colour" — better than nothing.
+                remap = new Dictionary<byte, byte>();
+                foreach (var kv in sorted)
+                {
+                    byte droppedIdx = kv.Key;
+                    if (allowedColors.Contains(droppedIdx)) continue;
+                    byte chosen = NearestAllowedPaletteIdx(droppedIdx, allowedColors, palette);
+                    remap[droppedIdx] = chosen;
+                }
             }
 
             for (int x = 0; x < 16; x++)
@@ -633,11 +1079,54 @@ namespace AutomaticChiselling
                         if (!goalData.Voxels[x, y, z]) continue;
                         byte tgt = goalData.MaterialIndex[x, y, z];
                         if (tgt == baseIdx) continue;
-                        if (!allowedColors.Contains(tgt)) continue;
-                        // REMOVE then ADD with the colored material
+                        if (!allowedColors.Contains(tgt))
+                        {
+                            // Dropped colour — substitute its closest allowed
+                            // neighbour so the voxel still gets a colour op
+                            // instead of remaining as base material.
+                            if (remap == null || !remap.TryGetValue(tgt, out tgt)) continue;
+                        }
+                        // REMOVE then ADD with the (possibly remapped) coloured material
                         ops.Add(new ChiselOperation(blockPos, x, y, z, 1, true, 0));
                         ops.Add(new ChiselOperation(blockPos, x, y, z, 1, false, tgt));
                     }
+        }
+
+        /// <summary>
+        /// Finds the perceptually-closest palette index in <paramref name="allowed"/>
+        /// to the colour at <paramref name="droppedIdx"/>. Falls back to the
+        /// first allowed entry when the palette isn't available — better than
+        /// returning the dropped index unchanged (which would leave a gap).
+        /// </summary>
+        private static byte NearestAllowedPaletteIdx(byte droppedIdx,
+            HashSet<byte> allowed, byte[][] palette)
+        {
+            if (allowed == null || allowed.Count == 0) return droppedIdx;
+            if (palette == null || droppedIdx >= palette.Length
+                || palette[droppedIdx] == null)
+            {
+                foreach (var a in allowed) return a; // first allowed
+                return droppedIdx;
+            }
+            var src = palette[droppedIdx];
+            int sr = src[0], sg = src[1], sb = src[2];
+            byte best = 0;
+            int bestDist = int.MaxValue;
+            bool any = false;
+            foreach (byte a in allowed)
+            {
+                if (a >= palette.Length || palette[a] == null) continue;
+                var c = palette[a];
+                int dr = c[0] - sr, dg = c[1] - sg, db = c[2] - sb;
+                int d = dr * dr + dg * dg + db * db; // RGB² — fine for "closest" decisions
+                if (d < bestDist) { bestDist = d; best = a; any = true; }
+            }
+            if (!any)
+            {
+                foreach (var a in allowed) return a;
+                return droppedIdx;
+            }
+            return best;
         }
 
         /// <summary>
@@ -769,8 +1258,17 @@ namespace AutomaticChiselling
                 ChiselReminder();
                 return;
             }
+            SetChiselMissing(false);
 
-            // Server lag protection (ChiselWiz style)
+            // Server lag protection (ChiselWiz style).
+            // We MUST update lastSentMs inside the branch — otherwise a long
+            // idle (player paused, switched tool, walked out of reach, etc.)
+            // leaves the timestamp stale and every subsequent tick satisfies
+            // (now - lastSentMs) > 500. The conveyor would halve opsPerTick
+            // once, return, then halve it again next tick, return again…
+            // never reaching the code path that resets the timer, freezing
+            // the run silently after any resume. The bug surfaced as "I
+            // switched tool / paused and the conveyor never starts again".
             long now = capi.ElapsedMilliseconds;
             if (adaptiveSpeed && !capi.IsSinglePlayer && lastSentMs > 0
                 && (now - lastSentMs) > SERVER_LAG_THRESHOLD_MS)
@@ -778,6 +1276,7 @@ namespace AutomaticChiselling
                 // Lag detected — reduce speed (only when adaptive is enabled)
                 opsPerTick = Math.Max(1, opsPerTick / 2);
                 successStreak = 0;
+                lastSentMs = now; // <-- break the retrigger loop after idle
                 return;
             }
 
@@ -801,6 +1300,14 @@ namespace AutomaticChiselling
                     continue; // already air, skip without counting as processed
                 }
 
+                // Reach guard — server silently drops interactions outside picking range.
+                if (!IsBlockInReach(breakPos))
+                {
+                    SetReachBlocked(true);
+                    return;
+                }
+                SetReachBlocked(false);
+
                 BreakBlock(breakPos);
                 breakIndex++;
                 processed++;
@@ -810,6 +1317,23 @@ namespace AutomaticChiselling
             while (!isBreakingPhase && processed < opsPerTick && currentIndex < operationQueue.Count)
             {
                 var op = operationQueue[currentIndex];
+
+                // PER-OP reach guard. The check used to live inside the
+                // block-switch branch below, which only runs when op.Block
+                // changes. A single chisel block can hold hundreds of ops
+                // back-to-back, so if the player walked out of range mid-
+                // block the conveyor would happily fire every remaining
+                // in-block packet — the server silently drops them while
+                // currentIndex advances on the client, the chisel item
+                // burns durability for nothing, and the HUD never raises
+                // the "out of reach" pill. Lifting the check to the top of
+                // the loop closes that hole.
+                if (!IsBlockInReach(op.Block))
+                {
+                    SetReachBlocked(true);
+                    return;
+                }
+                SetReachBlocked(false);
 
                 // Block switch — ensure chisel block exists + check state
                 if (lastChiseledBlock == null || !lastChiseledBlock.Equals(op.Block))
@@ -846,7 +1370,9 @@ namespace AutomaticChiselling
                     // ignoring material colors. If block is fresh (just created, all solid base)
                     // it would report "matches goal" and wipe out our coloring REMOVE+ADD ops.
                     // Skip to preserve the original op queue's coloring pairs.
-                    if (paletteToMaterialIdx.Count <= 1)
+                    bool blockHasColors = blockPaletteToMatIdx != null
+                        && blockPaletteToMatIdx.TryGetValue(op.Block, out var _bm) && _bm.Count > 0;
+                    if (!blockHasColors)
                     {
                         CheckAndFixPartialBlock(op.Block);
                     }
@@ -864,10 +1390,14 @@ namespace AutomaticChiselling
                 }
                 else
                 {
-                    // ADD op — look up materialIdx from the palette→material map.
-                    // Default to 0 (base material) for voxels with unmapped colors.
-                    if (!paletteToMaterialIdx.TryGetValue(op.PaletteIdx, out matIdx))
-                        matIdx = 0;
+                    // ADD op — resolve materialIdx from the chisel block's CURRENT
+                    // BlockIds at the time of sending. Pre-computed slot maps are
+                    // unreliable: AddMaterial packets can be rejected, the client copy
+                    // may be out of sync after a try/catch, and server append order
+                    // can drift. By the time we get here all prior AddMaterial packets
+                    // have been processed and synced back, so be.BlockIds reflects
+                    // the actual server-side MaterialIds layout for this block.
+                    matIdx = ResolveAddMatIdx(op);
                 }
                 SendChiselPacket(op.Block, op.X, op.Y, op.Z, op.IsRemove, matIdx);
                 currentIndex++;
@@ -877,7 +1407,7 @@ namespace AutomaticChiselling
             // Check completion
             if (!isBreakingPhase && currentIndex >= operationQueue.Count)
             {
-                capi.ShowChatMessage("Chiseling completed!");
+                // HUD hides itself via OnCompleted — no chat noise.
                 FinishChiseling();
                 return;
             }
@@ -1092,11 +1622,487 @@ namespace AutomaticChiselling
         /// </summary>
         private void FinishChiseling()
         {
-            activeChiseling = false;
             capi.World.UnregisterGameTickListener(tickerID);
+            tickerID = 0;
+
+            // Enter the SETTLE phase (see the settle-phase field comments). We
+            // already sent every op; now we wait — sending NOTHING — for the
+            // server to finish APPLYING them before judging what's actually
+            // wrong, so we don't re-chisel ops that are merely still in the
+            // server's backlog.
+            settlePolls = 0;
+            lastSettleGap = int.MaxValue;
+            settleNoDropStreak = 0;
+            if (verifyScope == null) verifyScope = new HashSet<BlockPos>(touchedBlocks);
+
+            int delayMs = capi.IsSinglePlayer ? 300 : 1500;
+            capi.World.RegisterCallback(_ => SettleTick(), delayMs);
+        }
+
+        /// <summary>
+        /// Settle poll: count the current gap (cheaply, read-only) and decide
+        /// whether the server is still catching up (gap shrinking → keep
+        /// waiting) or has plateaued (residual is real → correct it). Sends no
+        /// packets, so it never adds load to an already-saturated server.
+        /// </summary>
+        private void SettleTick()
+        {
+            if (!activeChiseling) return;
+            settlePolls++;
+
+            int gap = BuildCorrectiveOps().Count / 2; // REMOVE+ADD pair per gap
+            // pass = 0 signals the HUD "syncing with server" phase (real
+            // corrective passes are numbered from 1).
+            OnVerificationStatusChanged?.Invoke(0, gap);
+
+            if (gap == 0)
+            {
+                FinalizeComplete();
+                return;
+            }
+
+            if (gap < lastSettleGap) settleNoDropStreak = 0;
+            else settleNoDropStreak++;
+            lastSettleGap = gap;
+
+            // Keep waiting while the server is still making progress; stop once
+            // the gap has held steady for a few polls (server done) or we hit
+            // the absolute cap.
+            if (settleNoDropStreak < SETTLE_PLATEAU_LIMIT && settlePolls < MAX_SETTLE_POLLS)
+            {
+                int pollMs = capi.IsSinglePlayer ? 700 : 1500;
+                capi.World.RegisterCallback(_ => SettleTick(), pollMs);
+                return;
+            }
+
+            // Server has settled — correct the genuine residual through the
+            // existing corrective machinery (bounded by MAX_VERIFY_PASSES and
+            // the no-progress early-exit).
+            RunVerificationPass();
+        }
+
+        /// <summary>Shared completion: tear down run state and notify the HUD.</summary>
+        private void FinalizeComplete()
+        {
+            activeChiseling = false;
             DeleteProgressFile();
+            carveMonoMapping = null;
+            verificationAttempts = 0;
+            lastVerifyGapCount = int.MaxValue;
+            verifyScope = null;
+            inVerificationPhase = false;
             OnCompleted?.Invoke();
         }
+
+        /// <summary>
+        /// Fires once per verification pass. Reports the current diff size
+        /// to the HUD via OnVerificationStatusChanged (used to drive a status
+        /// pill that tells the player "Checking… N voxels left" so the post-
+        /// run pause doesn't look like a hang on big models).
+        /// </summary>
+        public event Action<int, int> OnVerificationStatusChanged; // (pass, remaining)
+
+        /// <summary>
+        /// Reads every model chisel block's current voxel state, compares
+        /// against the goal, and either:
+        ///   - re-runs the conveyor on the corrective op list (if anything
+        ///     mismatches and we still have retries left), OR
+        ///   - finalises completion (clean finish, or retries exhausted).
+        /// </summary>
+        private void RunVerificationPass()
+        {
+            verificationAttempts++;
+            // (C) First pass scans everything we touched; later passes inherit
+            // the narrowed scope set at the end of the previous pass.
+            if (verifyScope == null)
+                verifyScope = new HashSet<BlockPos>(touchedBlocks);
+
+            var corrective = BuildCorrectiveOps();
+            int gapCount = corrective.Count / 2; // REMOVE+ADD pair per gap
+            OnVerificationStatusChanged?.Invoke(verificationAttempts, gapCount);
+
+            // SAFETY GUARD (relative): a real run never gets the MAJORITY of the
+            // model wrong — genuine misses are always a small fraction of placed
+            // voxels. So only bail when the diff claims an implausible share is
+            // broken, which means the comparison itself is malfunctioning and a
+            // corrective pass would just re-flood/hang the server. Unlike the old
+            // fixed cap, this does NOT block legitimate large fixes (e.g. a big
+            // poster that genuinely lost many voxels).
+            int totalGoalVox = 0;
+            if (goalBlocksCache != null && verifyScope != null)
+                foreach (var pos in verifyScope)
+                    if (goalBlocksCache.TryGetValue(pos, out var gd) && gd != null)
+                        totalGoalVox += gd.VoxelCount;
+            if (totalGoalVox > 0 && gapCount > 500 && gapCount > totalGoalVox * 0.7)
+            {
+                capi.Logger.Notification(
+                    $"[autochisel] verification gap {gapCount} vs {totalGoalVox} goal "
+                    + "voxels is implausibly large — comparison unreliable, skipping "
+                    + "corrective pass (model left as the main run produced it).");
+                FinalizeComplete();
+                return;
+            }
+
+            // Stop if: clean (nothing left), retries exhausted, OR the last
+            // corrective pass made no progress. The no-progress guard is the
+            // big one — without it a handful of server-rejected voxels drag the
+            // player through all MAX_VERIFY_PASSES, each a delayMs wait + full
+            // block rescan, with the diff never shrinking. We always allow the
+            // FIRST corrective pass (lastVerifyGapCount starts at MaxValue)
+            // because it enables smart-facing, which often fixes what the main
+            // run could not.
+            bool madeProgress = gapCount < lastVerifyGapCount;
+            bool retry = corrective.Count > 0
+                && verificationAttempts < MAX_VERIFY_PASSES
+                && madeProgress;
+            lastVerifyGapCount = gapCount;
+            if (!retry)
+            {
+                FinalizeComplete();
+                return;
+            }
+
+            // (C) Next pass only needs the blocks that still diverged.
+            var nextScope = new HashSet<BlockPos>();
+            foreach (var op in corrective) nextScope.Add(op.Block);
+            verifyScope = nextScope;
+
+            // Install corrective queue and keep ticking. Same tick rate as a
+            // normal run — these are typically a handful of ops so they
+            // wrap up in one or two ticks.
+            operationQueue = corrective;
+            currentIndex = 0;
+            breakIndex = 0;
+            isBreakingPhase = false;
+            lastChiseledBlock = null;
+            lastToolMode = -1;
+            // Tell SendChiselPacket to use smart-facing for these ADDs.
+            // Without this, an ADD whose target's Y-axis neighbour is also
+            // empty silently fails — the very reason these voxels needed
+            // a corrective pass in the first place.
+            inVerificationPhase = true;
+
+            // CRITICAL: blocks whose ExpectedSlotFor reported "material not
+            // registered" need EnsureMaterialsForBlock to RUN AGAIN so it
+            // can retry the failed AddMaterial. Without dropping these from
+            // materialsInitialized the cache short-circuit would skip the
+            // retry, and the very reason their voxels stayed as base material
+            // in the first place — the missing slot in BlockIds — would
+            // persist forever. EnsureMaterialsForBlock is idempotent (its
+            // idToSlot scan skips already-registered materials), so removing
+            // the cache flag only costs us the materials that genuinely
+            // failed; everything else is a no-op.
+            foreach (var pos in needsMaterialReinit)
+                materialsInitialized.Remove(pos);
+
+            // The corrective ops re-target chisel blocks that should already
+            // exist and already have the right materials, so EnsureChiselBlock
+            // / EnsureMaterialsForBlock will be no-ops via their caches. We
+            // re-build paletteToMatIdx for safety in case a block was lost.
+            BuildPaletteToMaterialIdxMap();
+            int tickMs = capi.IsSinglePlayer ? 25 : 100;
+            tickerID = capi.World.RegisterGameTickListener(ProcessTick, tickMs);
+        }
+
+        /// <summary>
+        /// Walks every model chisel block, reads the current voxels +
+        /// materials via <c>BlockEntityMicroBlock.ConvertToVoxels</c>, and
+        /// builds a list of corrective ops to bring each block to the goal
+        /// state. Handles both colored and mono-colour, normal and carve
+        /// modes:
+        ///   - Normal mode: non-model voxels should be empty (REMOVE if
+        ///     they aren't), model voxels should be solid with the mapped
+        ///     material (ADD or REMOVE+ADD).
+        ///   - Carve mode: non-model voxels are intentionally left as the
+        ///     existing block's material, so we only check model voxels.
+        /// Returns an empty list when nothing needs fixing.
+        /// </summary>
+        private List<ChiselOperation> BuildCorrectiveOps()
+        {
+            var ops = new List<ChiselOperation>();
+            // Fresh detection each pass — blocks that needed re-init last
+            // round may have been fixed by now.
+            needsMaterialReinit.Clear();
+            var voxelBlocks = myVox?.GetVoxelBlocks();
+            if (voxelBlocks == null) return ops;
+
+            byte[][] palette = myVox?.Palette;
+
+            // (C) Only re-read blocks in the current verification scope: the
+            // first pass scans every block we TOUCHED (a block we never sent an
+            // op to can't have drifted from its goal); each retry narrows to the
+            // blocks that still diverged. Replaces the old "ConvertToVoxels over
+            // every block in the whole model, on every one of up to 8 passes".
+            IEnumerable<BlockPos> scan = verifyScope ?? (IEnumerable<BlockPos>)voxelBlocks.Keys;
+            foreach (var pos in scan)
+            {
+                if (!voxelBlocks.TryGetValue(pos, out var goalData)) continue;
+                var be = capi.World.BlockAccessor.GetBlockEntity(pos)
+                    as BlockEntityMicroBlock;
+                if (be == null) continue;
+                AppendDiffOpsForBlock(pos, goalData, be, palette, ops);
+            }
+            return ops;
+        }
+
+        /// <summary>
+        /// Per-block diff: emits the minimal set of REMOVE/ADD ops that bring
+        /// the existing chisel block at <paramref name="blockPos"/> to the goal
+        /// in <paramref name="goalData"/>. Same algorithm is used in two
+        /// places:
+        ///   - <see cref="BuildCorrectiveOps"/> (verification at the END of a
+        ///     run — catches anything the server dropped along the way).
+        ///   - <see cref="BuildOperationQueue"/> (variant 3, at the START —
+        ///     when the world block is already a chisel BE we diff against
+        ///     the goal instead of regenerating the whole block from scratch.
+        ///     Re-running an unchanged model on the same world becomes a
+        ///     no-op, no chisel-durability is wasted).
+        ///
+        /// <paramref name="blockPaletteToMatIdx"/> for this block must be
+        /// populated before this is called — without it the per-voxel slot
+        /// check falls back to "presence only" and we'd skip material
+        /// mismatches.
+        /// </summary>
+        private void AppendDiffOpsForBlock(BlockPos blockPos, VoxelBlockData goalData,
+            BlockEntityMicroBlock be, byte[][] palette, List<ChiselOperation> ops)
+        {
+            BoolArray16x16x16 curVoxels;
+            byte[,,] curMatIdx;
+            try { be.ConvertToVoxels(out curVoxels, out curMatIdx); }
+            catch { return; }
+            if (curVoxels == null) return;
+
+            // Per-block slot map (palette index → MaterialIds slot) was
+            // built at conveyor start. Without it we can't tell whether
+            // the current material at a position is "correct" — fall
+            // back to a presence-only diff (treat any solid voxel as OK).
+            blockPaletteToMatIdx.TryGetValue(blockPos, out var blockMap);
+
+            // Build the same "dropped palette → nearest registered palette"
+            // remap that AppendColoringOps uses, so this pass agrees with
+            // main-run op generation on what colour each voxel should be.
+            // Without this, voxels whose original palette idx fell outside
+            // the chisel-block's top-15 would be flagged as "wrong material"
+            // here (their slot is the REMAPPED idx, not the original) and
+            // the corrective REMOVE+ADD with the ORIGINAL palette would
+            // either re-fail (no registered slot) or overwrite the
+            // already-correct voxel with base material.
+            HashSet<byte> allowedKeys = null;
+            if (blockMap != null && blockMap.Count > 0)
+                allowedKeys = new HashSet<byte>(blockMap.Keys);
+
+            int[] blockIds = be.BlockIds;
+
+            // We split the diff into two output streams and emit them in
+            // order at the end:
+            //   1. pureRemove[x,y,z] — voxels solid in current but EMPTY in
+            //      goal. These can be cleared with hierarchical brushes
+            //      (8→4→2→1) — same optimisation ComputeBlockOps uses for
+            //      fresh blocks. Without this, the diff path would emit one
+            //      brush-1 REMOVE per leftover voxel; user reported the
+            //      regression on a "redo a half-finished figure" run, where
+            //      thousands of brush-1 ops crawled layer-by-layer instead
+            //      of clearing chunks at brush 8.
+            //   2. perVoxelOps — ADDs (and material-swap REMOVE+ADD pairs).
+            //      Each voxel has its own palette index so these can't be
+            //      brush-batched; they stay brush-1.
+            bool[,,] pureRemove = new bool[16, 16, 16];
+            int pureRemoveCount = 0;
+            var perVoxelOps = new List<ChiselOperation>();
+
+            for (int x = 0; x < 16; x++)
+                for (int y = 0; y < 16; y++)
+                    for (int z = 0; z < 16; z++)
+                    {
+                        bool goalSolid = goalData.Voxels[x, y, z];
+                        bool curSolid  = curVoxels[x, y, z];
+
+                        if (PreserveSurroundings)
+                        {
+                            // Carve mode: non-model voxels stay base —
+                            // never our concern.
+                            if (!goalSolid) continue;
+                        }
+
+                        if (goalSolid)
+                        {
+                            byte goalPalette = goalData.MaterialIndex[x, y, z];
+
+                            // Apply main-run remap: if this palette idx
+                            // was dropped from the chisel block's top-15
+                            // it never had its own MaterialIds slot —
+                            // main run already redirected its voxels to
+                            // the nearest registered palette. Verification
+                            // must do the same; otherwise it'd re-emit
+                            // with the unregistered palette and break the
+                            // (already-correct) remapped voxel.
+                            // Only a genuinely MAPPED colour that was dropped
+                            // from this block's top-15 may be remapped to its
+                            // nearest allowed colour. The base sentinel / any
+                            // unmapped palette index (e.g. 255) must NOT be
+                            // remapped — those voxels are meant to stay the BASE
+                            // block. The old code remapped 255 → a real colour,
+                            // then flagged every base voxel as "wrong material"
+                            // → tens of thousands of false diffs (the whole
+                            // base-coloured body of the model) → a re-chisel
+                            // that overloaded the server. Gating on "is this
+                            // actually a mapped colour?" fixes it.
+                            var mapping = ActiveMapping;
+                            bool isMappedColor = mapping != null
+                                && mapping.TryGet(goalPalette, out _);
+
+                            byte effectivePalette = goalPalette;
+                            if (isMappedColor && allowedKeys != null
+                                && !allowedKeys.Contains(goalPalette))
+                            {
+                                effectivePalette = NearestAllowedPaletteIdx(
+                                    goalPalette, allowedKeys, palette);
+                            }
+
+                            bool registered;
+                            byte expectedSlot = ExpectedSlotFor(blockMap, effectivePalette, blockIds, out registered);
+
+                            // CRITICAL: when the goal palette maps to a real
+                            // coloured block but that block hasn't actually
+                            // landed in BlockIds (server-side AddMaterial
+                            // failed or was skipped in the main run), the
+                            // old comparison would see actualSlot=0 ==
+                            // expectedSlot=0 and skip the voxel — leaving
+                            // it as base material forever. We mark such
+                            // blocks for material RE-INIT so the next
+                            // EnsureMaterialsForBlock call re-tries the
+                            // missing add, then emit a corrective REMOVE+ADD
+                            // for this voxel; ResolveAddMatIdx at send time
+                            // will pick up the now-registered slot.
+                            if (!registered)
+                            {
+                                needsMaterialReinit.Add(blockPos);
+                                if (curSolid)
+                                {
+                                    perVoxelOps.Add(new ChiselOperation(blockPos, x, y, z, 1, isRemove: true,  paletteIdx: 0));
+                                    perVoxelOps.Add(new ChiselOperation(blockPos, x, y, z, 1, isRemove: false, paletteIdx: effectivePalette));
+                                }
+                                else
+                                {
+                                    perVoxelOps.Add(new ChiselOperation(blockPos, x, y, z, 1, isRemove: false, paletteIdx: effectivePalette));
+                                }
+                                continue;
+                            }
+
+                            byte actualSlot = (curSolid && curMatIdx != null) ? curMatIdx[x, y, z] : (byte)255;
+
+                            // ROBUST material check — compare the actual BLOCK,
+                            // not the slot NUMBER. The slot index this pass
+                            // re-derives and the slot the run actually used can
+                            // legitimately differ, so comparing indices once
+                            // flagged the whole model as wrong. But the BLOCK at
+                            // a correctly-placed voxel always equals the expected
+                            // block regardless of which slot holds it — so this
+                            // catches BOTH "still base where a colour was wanted"
+                            // AND "painted with the wrong colour" (what the old
+                            // exact-slot check caught) with no false positives.
+                            // Falls back to presence-only when BlockIds is
+                            // unavailable (expectedBlockId == actualBlockId == -1).
+                            int expectedBlockId = (blockIds != null && expectedSlot >= 0 && expectedSlot < blockIds.Length)
+                                ? blockIds[expectedSlot] : -1;
+                            int actualBlockId = (curSolid && blockIds != null && actualSlot >= 0 && actualSlot < blockIds.Length)
+                                ? blockIds[actualSlot] : -1;
+                            bool materialOK = curSolid && actualBlockId == expectedBlockId;
+                            if (materialOK) continue;
+
+                            if (curSolid)
+                            {
+                                // Still base where a colour is wanted → REMOVE + ADD
+                                perVoxelOps.Add(new ChiselOperation(blockPos, x, y, z, 1, isRemove: true,  paletteIdx: 0));
+                                perVoxelOps.Add(new ChiselOperation(blockPos, x, y, z, 1, isRemove: false, paletteIdx: effectivePalette));
+                            }
+                            else
+                            {
+                                // Just need to add the missing voxel
+                                perVoxelOps.Add(new ChiselOperation(blockPos, x, y, z, 1, isRemove: false, paletteIdx: effectivePalette));
+                            }
+                        }
+                        else
+                        {
+                            // Goal empty + currently solid → pure REMOVE.
+                            // Defer to the hierarchical sweep below so it
+                            // can collapse contiguous regions into 8/4/2
+                            // brushes instead of brush-1 spam.
+                            if (curSolid)
+                            {
+                                pureRemove[x, y, z] = true;
+                                pureRemoveCount++;
+                            }
+                        }
+                    }
+
+            // Emit pure removes first with hierarchical brushes (8→4→2→1),
+            // then per-voxel adds and swaps. Order matters only loosely —
+            // these touch disjoint voxels — but doing big removes first
+            // clears the block down to its true shape so subsequent per-
+            // voxel ADD ops have the simplest possible neighbourhood for
+            // server-side facing checks.
+            if (pureRemoveCount > 0)
+                GenerateHierarchicalOps(blockPos, pureRemove, pureRemoveCount, isRemove: true, ops);
+
+            ops.AddRange(perVoxelOps);
+        }
+
+        /// <summary>
+        /// Computes the chisel-block MaterialIds slot that a goal palette
+        /// index SHOULD resolve to. The <paramref name="registered"/> out
+        /// param distinguishes two cases where the slot comes back as 0:
+        ///   - true  (intentional base): the palette has no mapping, or its
+        ///           mapped block IS the base block at slot 0
+        ///   - false (missing material): the palette IS mapped to a real
+        ///           coloured block, but that block isn't yet in BlockIds
+        ///           because the main run's AddMaterial failed for it
+        ///
+        /// BuildCorrectiveOps uses this distinction: missing-material blocks
+        /// get queued for re-init AND for re-painting their voxels.
+        /// </summary>
+        private byte ExpectedSlotFor(Dictionary<byte, byte> blockMap,
+            byte goalPalette, int[] blockIds, out bool registered)
+        {
+            registered = true; // assume OK unless we discover the material is missing
+            var mapping = ActiveMapping;
+            if (mapping == null) return 0;
+            if (!mapping.TryGet(goalPalette, out AssetLocation loc)) return 0;
+            var block = capi.World.GetBlock(loc);
+            if (block == null || block.Id == 0) return 0;
+
+            // PRIMARY PATH: scan client BlockIds. Mirrors ResolveAddMatIdx's
+            // primary path so verification stays consistent with what the
+            // ADD packets actually target. Slot 0 is the intentional base
+            // slot when the mapped block matches the base, so we treat that
+            // as registered=true (no false-positive "missing material").
+            if (blockIds != null)
+            {
+                if (blockIds.Length > 0 && blockIds[0] == block.Id) return 0;
+                for (int i = 1; i < blockIds.Length && i < 255; i++)
+                    if (blockIds[i] == block.Id) return (byte)i;
+            }
+
+            // FALLBACK: per-block map from EnsureMaterialsForBlock. Catches
+            // the local-mirror-threw / server-accepted divergence the same
+            // way ResolveAddMatIdx does.
+            if (blockMap != null && blockMap.TryGetValue(goalPalette, out byte trustedSlot))
+                return trustedSlot;
+
+            // Mapped to a non-base block, but that block isn't anywhere we
+            // can see — material registration failed in the main run.
+            registered = false;
+            return 0;
+        }
+
+        /// <summary>
+        /// Set of chisel block positions where BuildCorrectiveOps detected
+        /// a missing colour material in BlockIds. <see cref="RunVerificationPass"/>
+        /// removes these from <c>materialsInitialized</c> before re-installing
+        /// the corrective queue, so the next <see cref="EnsureMaterialsForBlock"/>
+        /// call retries the failed AddMaterial.
+        /// </summary>
+        private readonly HashSet<BlockPos> needsMaterialReinit = new HashSet<BlockPos>();
 
         private void ReportProgress()
         {
@@ -1180,17 +2186,29 @@ namespace AutomaticChiselling
             }
             else
             {
-                // Pick the Y axis: most common case (y > 0) uses facing=UP with packetY=y-1.
-                // For y == 0 (bottom voxel of the chisel block) use facing=DOWN with packetY=1.
-                if (y > 0)
+                // (A) Primary: derive the facing from the KNOWN goal shape. Its
+                // source neighbour is guaranteed solid at send time — the only
+                // voxel ever transiently empty is the one we just removed in a
+                // recolour pair — so the ADD lands on the first try without
+                // depending on the lagging client block-entity cache. This
+                // replaces the old fixed UP/DOWN heuristic (whose source could
+                // be a carved-away voxel → silent reject → a gap for the
+                // verification pass to chase).
+                bool picked = TryPickGoalFacing(pos, x, y, z,
+                    out facing, out packetX, out packetY, out packetZ);
+
+                // Fallback during verification only: read the live BE state in
+                // case the goal-neighbour itself didn't land yet this run.
+                if (!picked && inVerificationPhase)
+                    picked = TryPickSmartFacing(pos, x, y, z,
+                        out facing, out packetX, out packetY, out packetZ);
+
+                // Last resort: the Y heuristic (UP for y>0, DOWN for y==0).
+                if (!picked)
                 {
-                    facing = BlockFacing.indexUP;
-                    packetY = y - 1;
-                }
-                else
-                {
-                    facing = BlockFacing.indexDOWN;
-                    packetY = 1;
+                    packetX = x; packetZ = z;
+                    if (y > 0) { facing = BlockFacing.indexUP;   packetY = y - 1; }
+                    else       { facing = BlockFacing.indexDOWN; packetY = 1;     }
                 }
             }
 
@@ -1208,6 +2226,92 @@ namespace AutomaticChiselling
                 data = ms.ToArray();
             }
             capi.Network.SendBlockEntityPacket(pos, 1010, data);
+
+            // (C) Record that we touched this block so the post-run verification
+            // can re-read only the blocks that actually received ops.
+            touchedBlocks.Add(pos);
+        }
+
+        // Six 6-neighbour source offsets in priority order: Y first (matches the
+        // historical default so simple cases keep the same facing), then the
+        // horizontal axes. Each row: (sourceDX, sourceDY, sourceDZ, facingIndex);
+        // facing points FROM the source voxel TO the target — the server adds at
+        // source + facing.Normali.
+        private static readonly int[,] FacingCandidates =
+        {
+            {  0, -1,  0, BlockFacing.indexUP    }, // source below target
+            {  0, +1,  0, BlockFacing.indexDOWN  }, // source above target
+            { -1,  0,  0, BlockFacing.indexEAST  }, // source to west
+            { +1,  0,  0, BlockFacing.indexWEST  }, // source to east
+            {  0,  0, -1, BlockFacing.indexSOUTH }, // source to north
+            {  0,  0, +1, BlockFacing.indexNORTH }, // source to south
+        };
+
+        /// <summary>
+        /// (A) Picks an ADD facing whose source neighbour is solid in the GOAL
+        /// shape (read from <see cref="goalBlocksCache"/>), considering only
+        /// in-block neighbours. Because the goal is known exactly and only the
+        /// just-removed voxel of a recolour pair is ever transiently empty, a
+        /// goal-solid neighbour is reliably solid when the packet is sent — so
+        /// the ADD lands without consulting the lagging client BE cache. Returns
+        /// false when no in-block goal-solid neighbour exists (caller falls back
+        /// to BE smart facing / the UP-DOWN heuristic).
+        /// </summary>
+        private bool TryPickGoalFacing(BlockPos pos, int tx, int ty, int tz,
+            out int facing, out int packetX, out int packetY, out int packetZ)
+        {
+            facing = 0; packetX = tx; packetY = ty; packetZ = tz;
+            if (goalBlocksCache == null) return false;
+            if (!goalBlocksCache.TryGetValue(pos, out var goal) || goal == null) return false;
+
+            for (int i = 0; i < FacingCandidates.GetLength(0); i++)
+            {
+                int sx = tx + FacingCandidates[i, 0];
+                int sy = ty + FacingCandidates[i, 1];
+                int sz = tz + FacingCandidates[i, 2];
+                if (sx < 0 || sx > 15 || sy < 0 || sy > 15 || sz < 0 || sz > 15) continue;
+                if (!goal.Voxels[sx, sy, sz]) continue;
+
+                packetX = sx; packetY = sy; packetZ = sz;
+                facing  = FacingCandidates[i, 3];
+                return true;
+            }
+            return false;
+        }
+
+        /// <summary>
+        /// BE-state fallback used only during verification: picks an ADD facing
+        /// whose source voxel is solid in the chisel block's CURRENT voxel state
+        /// (reads the live BlockEntity). Used when the goal-based picker fails
+        /// because a goal-solid neighbour hasn't actually landed yet this run.
+        /// Returns false when all six neighbours are empty.
+        /// </summary>
+        private bool TryPickSmartFacing(BlockPos pos, int tx, int ty, int tz,
+            out int facing, out int packetX, out int packetY, out int packetZ)
+        {
+            facing = 0; packetX = tx; packetY = ty; packetZ = tz;
+            var be = capi.World.BlockAccessor.GetBlockEntity(pos) as BlockEntityMicroBlock;
+            if (be == null) return false;
+            BoolArray16x16x16 vox;
+            try { be.ConvertToVoxels(out vox, out _); }
+            catch { return false; }
+            if (vox == null) return false;
+
+            for (int i = 0; i < FacingCandidates.GetLength(0); i++)
+            {
+                int sx = tx + FacingCandidates[i, 0];
+                int sy = ty + FacingCandidates[i, 1];
+                int sz = tz + FacingCandidates[i, 2];
+                if (sx < 0 || sx > 15 || sy < 0 || sy > 15 || sz < 0 || sz > 15) continue;
+                if (!vox[sx, sy, sz]) continue;
+
+                packetX = sx;
+                packetY = sy;
+                packetZ = sz;
+                facing  = FacingCandidates[i, 3];
+                return true;
+            }
+            return false;
         }
 
         private bool BreakBlock(BlockPos pos)
@@ -1268,13 +2372,60 @@ namespace AutomaticChiselling
             return slot?.Itemstack?.Collectible is ItemChisel;
         }
 
+        /// <summary>
+        /// Checks if the given block is within the player's picking range. The VS server
+        /// silently rejects interactions on blocks outside this range, so we have to
+        /// pause the conveyor when the player walks away — otherwise client-side ops
+        /// keep advancing while nothing is actually applied in the world.
+        /// Mirrors VS's own pattern: distance-from-eye + 0.5 tolerance.
+        /// </summary>
+        private bool IsBlockInReach(BlockPos pos)
+        {
+            if (pos == null) return false;
+            var player = capi?.World?.Player;
+            if (player?.Entity == null) return true; // can't check — let it pass
+
+            // Creative mode = no range limit (matches vanilla picking behaviour).
+            // Spectator likewise has no reach restrictions.
+            var mode = player.WorldData.CurrentGameMode;
+            if (mode == EnumGameMode.Creative || mode == EnumGameMode.Spectator) return true;
+
+            var eye = player.Entity.Pos.XYZ.Add(player.Entity.LocalEyePos);
+            // Block "centre" — distance is from cube centre, not its (min) corner.
+            // Matches how VS itself measures.
+            double cx = pos.X + 0.5, cy = pos.Y + 0.5, cz = pos.Z + 0.5;
+            double dx = cx - eye.X, dy = cy - eye.Y, dz = cz - eye.Z;
+            double distSq = dx * dx + dy * dy + dz * dz;
+            float reach = ModSettings.Instance.ReachDistance + REACH_TOLERANCE;
+            return distSq <= reach * reach;
+        }
+
+        private void SetReachBlocked(bool blocked)
+        {
+            if (reachBlocked == blocked) return;
+            reachBlocked = blocked;
+            OnReachStateChanged?.Invoke(blocked);
+        }
+
         private void ChiselReminder()
         {
-            if (capi.ElapsedMilliseconds - lastReminder > 3000)
-            {
-                capi.ShowChatMessage("Take the chisel in your hand!");
-                lastReminder = capi.ElapsedMilliseconds;
-            }
+            // No more chat spam — the HUD shows a single badge while the chisel is
+            // missing and clears it as soon as the player picks one up.
+            SetChiselMissing(true);
+        }
+
+        private void SetChiselMissing(bool missing)
+        {
+            if (chiselMissing == missing) return;
+            chiselMissing = missing;
+            OnChiselMissingChanged?.Invoke(missing);
+        }
+
+        private void SetMaterialMissing(string displayName)
+        {
+            if (lastMissingMaterialName == displayName) return;
+            lastMissingMaterialName = displayName;
+            OnMaterialMissingChanged?.Invoke(displayName);
         }
 
         /// <summary>Finds a slot (hotbar or backpack) containing the given block; null if none.</summary>
@@ -1299,6 +2450,40 @@ namespace AutomaticChiselling
 
             return Scan(invMgr.GetOwnInventory(GlobalConstants.hotBarInvClassName))
                 ?? Scan(invMgr.GetOwnInventory(GlobalConstants.backpackInvClassName));
+        }
+
+        /// <summary>
+        /// Finds an empty inventory slot we can briefly use as a "scratch" slot
+        /// for creative material insertion. Prefers backpack (less visible to
+        /// the player), falls back to a non-chisel hotbar slot.
+        /// </summary>
+        private (ItemSlot slot, InventoryBase inv, int slotId) FindEmptyInventorySlotForCreative(int chiselSlot)
+        {
+            var invMgr = capi.World.Player.InventoryManager;
+            if (invMgr == null) return (null, null, -1);
+
+            var backpack = invMgr.GetOwnInventory(GlobalConstants.backpackInvClassName) as InventoryBase;
+            if (backpack != null)
+            {
+                for (int i = 0; i < backpack.Count; i++)
+                {
+                    var s = backpack[i];
+                    if (s != null && s.Itemstack == null) return (s, backpack, i);
+                }
+            }
+
+            var hotbar = invMgr.GetOwnInventory(GlobalConstants.hotBarInvClassName) as InventoryBase;
+            if (hotbar != null)
+            {
+                for (int i = 0; i < hotbar.Count; i++)
+                {
+                    if (i == chiselSlot) continue;
+                    var s = hotbar[i];
+                    if (s != null && s.Itemstack == null) return (s, hotbar, i);
+                }
+            }
+
+            return (null, null, -1);
         }
 
         /// <summary>Finds the first hotbar slot containing an ItemChisel, or -1.</summary>
@@ -1333,20 +2518,13 @@ namespace AutomaticChiselling
             return false;
         }
 
-        private AssetLocation lastRequestedMaterial;
-        private long lastMaterialRequestMs;
-
         private void RequestMaterialInChat(AssetLocation loc)
         {
-            if (loc == null) return;
-            if (loc.Equals(lastRequestedMaterial)
-                && capi.ElapsedMilliseconds - lastMaterialRequestMs < 5000) return;
-            lastRequestedMaterial = loc;
-            lastMaterialRequestMs = capi.ElapsedMilliseconds;
-
+            // Now wired through OnMaterialMissingChanged → HUD badge instead of chat spam.
+            if (loc == null) { SetMaterialMissing(null); return; }
             var block = capi.World.GetBlock(loc);
             string displayName = block?.GetPlacedBlockName(capi.World, null) ?? loc.ToString();
-            capi.ShowChatMessage($"[AutoChisel] Need '{displayName}' in inventory to continue. Add to hotbar or backpack.");
+            SetMaterialMissing(displayName);
         }
 
         // ============================================================================
@@ -1365,8 +2543,9 @@ namespace AutomaticChiselling
         private bool EnsureMaterialsForBlock(BlockPos pos)
         {
             if (materialsInitialized.Contains(pos)) return true;
-            // Mono-color: nothing to add, base material from EnsureChiselBlock is enough
-            if (paletteToMaterialIdx == null || paletteToMaterialIdx.Count <= 1)
+
+            // No colored materials for this block → nothing to register beyond the base block
+            if (!blockPaletteToMatIdx.TryGetValue(pos, out var blockMap) || blockMap.Count == 0)
             {
                 materialsInitialized.Add(pos);
                 return true;
@@ -1376,53 +2555,345 @@ namespace AutomaticChiselling
             if (be == null) return false;  // BE not synced yet, retry next tick
 
             var mouseSlot = capi.World.Player.InventoryManager?.MouseItemSlot;
-            if (mouseSlot == null || mouseSlot.Itemstack != null) return false;
+            if (mouseSlot == null) return false;
+            if (mouseSlot.Itemstack != null)
+            {
+                // The conveyor uses the mouse slot to deliver materials to the
+                // AddMaterial server packet. If the player has anything in
+                // their cursor (picked up an item while we were paused for
+                // reach, opened a chest, etc.) the toolmode-1 mechanism can't
+                // run and we'd silently freeze. Surface the situation through
+                // the HUD AND try to recover automatically in creative mode
+                // (toss the cursor content into the creative black-hole slot).
+                bool inCreativeNow = capi.World.Player.WorldData?.CurrentGameMode
+                    == EnumGameMode.Creative;
+                if (inCreativeNow)
+                {
+                    var mouseInv = capi.World.Player.InventoryManager
+                        .GetOwnInventory(GlobalConstants.mousecursorInvClassName) as InventoryBase;
+                    if (mouseInv != null)
+                        DiscardMouseSlotViaCreativeBlackHole(mouseInv, mouseSlot);
+                    // Next tick we'll come back and find the cursor empty.
+                    return false;
+                }
+                SetMouseBusy(true);
+                return false;
+            }
+            SetMouseBusy(false);
 
             int chiselSlot = FindChiselHotbarSlot();
             if (chiselSlot < 0)
             {
-                // Only chat this occasionally — it's actionable for the player
-                if (capi.ElapsedMilliseconds - lastChiselReminderMs > 5000)
-                {
-                    capi.ShowChatMessage("[AutoChisel] Put a chisel in hotbar for colored chiseling.");
-                    lastChiselReminderMs = capi.ElapsedMilliseconds;
-                }
+                // Re-uses the chisel-missing badge — same root cause from the player's
+                // POV (no chisel reachable). HUD shows one line, no chat spam.
+                SetChiselMissing(true);
                 return false;
             }
 
-            // Iterate in materialIdx order. Skip materialIdx 0 (base — placed during
-            // EnsureChiselBlock, already in MaterialIds[0]).
+            // Snapshot existing materials BEFORE adding anything.
+            // - For pre-existing blocks (e.g. partial build from a prior run): catches
+            //   the actual slot of every already-registered material.
+            // - For fresh blocks: only the base block (slot 0) is present.
+            var idToSlot = BuildBlockIdToSlotMap(be);
+
+            // Track the next slot the SERVER will assign. AddMaterial server-side always
+            // appends, so the next added material lands at MaterialIds.Length.
+            // We track this ourselves because we cannot rely on the CLIENT's be.BlockIds:
+            // if be.AddMaterial throws (silently caught in SendAddMaterial), the client
+            // copy is missing entries while the server has them. Using a counter keeps
+            // the slot indices in sync with the server regardless of client-side throws.
+            int expectedNextSlot = 0;
+            if (be.BlockIds != null)
+            {
+                for (int i = 0; i < be.BlockIds.Length && i < 255; i++)
+                    if (be.BlockIds[i] != 0 && i + 1 > expectedNextSlot)
+                        expectedNextSlot = i + 1;
+            }
+
+            var actualMap = new Dictionary<byte, byte>(blockMap.Count);
             bool addedAny = false;
-            // Iterate in strict matIdx order. Server's AddMaterial appends to MaterialIds,
-            // so the Nth AddMaterial call creates MaterialIds[base+N]. Our paletteToMaterialIdx
-            // MUST match that ordering — sort by value explicitly (Dictionary iteration order
-            // isn't contractually guaranteed, although in practice it's insertion order in .NET).
-            foreach (var kvp in paletteToMaterialIdx.OrderBy(k => k.Value))
+            bool isCreative = capi.World.Player.WorldData?.CurrentGameMode == EnumGameMode.Creative;
+
+            var effectiveMapping = ActiveMapping;
+            if (effectiveMapping == null)
+            {
+                materialsInitialized.Add(pos);
+                return true;
+            }
+
+            foreach (var kvp in blockMap.OrderBy(k => k.Value))
             {
                 byte paletteIdx = kvp.Key;
-                if (!myVox.MaterialMapping.TryGet(paletteIdx, out AssetLocation blockLoc)) continue;
+                if (!effectiveMapping.TryGet(paletteIdx, out AssetLocation blockLoc)) continue;
+                var block = capi.World.GetBlock(blockLoc);
+                if (block == null || block.Id == 0) continue;
 
-                if (ChiselBlockHasMaterial(pos, blockLoc)) continue;
+                if (idToSlot.TryGetValue(block.Id, out byte existingSlot))
+                {
+                    // Already registered at a known slot — record it and move on
+                    actualMap[paletteIdx] = existingSlot;
+                    continue;
+                }
 
+                // Creative path — server-side ItemChisel.SetToolMode (toolmode=-1)
+                // reads from MouseItemSlot AND in creative mode does NOT consume
+                // from mouse. So we must:
+                //   1) put 1×block in mouse via Packet_CreateItemstack (creative-only)
+                //   2) trigger toolmode -1 → server registers material on the BE
+                //   3) drop mouse to ground via Packet_MoveItemstack (Id=8) — same
+                //      mechanism as the player's drop key (Q). This is the only
+                //      vanilla path that actually nulls MouseItemSlot.Itemstack
+                //      server-side; Packet_CreateItemstack with a 0-size stack
+                //      leaves a non-null 0×stack in the slot (Empty checks
+                //      itemstack==null, not StackSize). The dropped item briefly
+                //      spawns as a ground entity and despawns by itself.
+                if (isCreative)
+                {
+                    var mouseInv = capi.World.Player.InventoryManager
+                        .GetOwnInventory(GlobalConstants.mousecursorInvClassName) as InventoryBase;
+                    if (mouseInv == null || mouseInv.Count == 0)
+                    { RequestMaterialInChat(blockLoc); return false; }
+
+                    var mouseCursor = mouseInv[0];
+
+                    // Step 1: place 1×block in mouse, both client- and server-side.
+                    var pickStack = new ItemStack(block, 1);
+                    mouseCursor.Itemstack = pickStack;
+                    mouseCursor.MarkDirty();
+                    SendCreativeStack(mouseInv, 0, pickStack, block.Id);
+
+                    // Step 2: chisel must be the active hand (server reads its
+                    // tool-modes from the active hotbar slot's collectible).
+                    capi.World.Player.InventoryManager.ActiveHotbarSlotNumber = chiselSlot;
+                    SendToolModePacket(pos, -1);
+
+                    // Step 3: discard the mouse via the creative inventory's
+                    // built-in black-hole slot (index 99999 of the "creative"
+                    // inventory). ItemSlotBlackHole.OnItemSlotModified nulls its
+                    // own itemstack, so the move zeros both ends server-side
+                    // without spawning a ground item or polluting the player's
+                    // backpack. This is the same mechanism vanilla uses when the
+                    // player drags a stack onto the creative item picker.
+                    DiscardMouseSlotViaCreativeBlackHole(mouseInv, mouseCursor);
+
+                    // Mirror AddMaterial on the client BE so subsequent matIdx
+                    // lookups and the conveyor's progress tracking stay in sync.
+                    int localMatIdx = -1;
+                    try { localMatIdx = be.AddMaterial(block, out bool _, false); }
+                    catch { }
+
+                    SetMaterialMissing(null);
+
+                    byte slotAssigned = localMatIdx >= 0 ? (byte)localMatIdx : (byte)expectedNextSlot;
+                    actualMap[paletteIdx] = slotAssigned;
+                    idToSlot[block.Id] = slotAssigned;
+                    expectedNextSlot = Math.Max(expectedNextSlot, slotAssigned) + 1;
+                    addedAny = true;
+                    continue;
+                }
+
+                // Survival path — block must be in inventory; pick to mouse,
+                // toolmode -1 packet adds it as material on the chisel block.
                 var materialSlot = FindInventorySlotWithBlock(blockLoc);
                 if (materialSlot == null)
                 {
                     RequestMaterialInChat(blockLoc);
                     return false;
                 }
-
+                SetMaterialMissing(null);
                 if (!SendAddMaterial(pos, materialSlot, chiselSlot))
-                {
                     return false;
-                }
+
+                byte assignedSlot = (byte)expectedNextSlot;
+                actualMap[paletteIdx] = assignedSlot;
+                idToSlot[block.Id] = assignedSlot;
+                expectedNextSlot++;
                 addedAny = true;
             }
 
-            // Batched: rebuild mesh only once after all materials are added
             if (addedAny) be.MarkDirty(true);
+
+            // Store the map with actual slot positions so ProcessTick uses the right matIdx
+            if (actualMap.Count > 0)
+                blockPaletteToMatIdx[pos] = actualMap;
 
             materialsInitialized.Add(pos);
             return true;
+        }
+
+        /// <summary>
+        /// Sends a vanilla "creative-pick" packet (Packet_Client Id=10). The server
+        /// accepts these only from creative players and writes the stack directly
+        /// into the named slot. Pass <paramref name="stack"/>=null to clear the
+        /// slot — we send a 0-size stack of <paramref name="placeholderBlockId"/>
+        /// (a real block id, e.g. the one we just placed) so the server's
+        /// StackConverter.FromPacket and audit log don't NRE.
+        /// </summary>
+        private void SendCreativeStack(InventoryBase inv, int slotId, ItemStack stack, int placeholderBlockId)
+        {
+            try
+            {
+                Packet_ItemStack payload;
+                if (stack != null && stack.StackSize > 0)
+                {
+                    payload = StackConverter.ToPacket(stack);
+                }
+                else
+                {
+                    // 0-size stack of a real block — slot becomes Empty server-side
+                    // (Empty == StackSize<=0) without crashing the audit-log path.
+                    payload = new Packet_ItemStack
+                    {
+                        ItemClass = (int)EnumItemClass.Block,
+                        ItemId = placeholderBlockId > 0 ? placeholderBlockId : 1,
+                        StackSize = 0,
+                        Attributes = new byte[0]
+                    };
+                }
+
+                var packet = new Packet_Client
+                {
+                    Id = 10,
+                    CreateItemstack = new Packet_CreateItemstack
+                    {
+                        Itemstack = payload,
+                        TargetInventoryId = inv.InventoryID,
+                        TargetSlot = slotId,
+                        TargetLastChanged = inv.lastChangedSinceServerStart
+                    }
+                };
+                capi.Network.SendPacketClient(packet);
+            }
+            catch { /* network not ready, packet shape changed — fail soft */ }
+        }
+
+        /// <summary>
+        /// Discards whatever is in the mouse slot via the creative inventory's
+        /// built-in black-hole slot (slot index 99999 of the "creative" inventory).
+        /// Server-side <c>ItemSlotBlackHole.OnItemSlotModified</c> resets its own
+        /// <c>itemstack</c> to null, so a Packet_MoveItemstack into that slot
+        /// nulls BOTH ends of the move — the mouse becomes truly empty and no
+        /// item is spawned in the world or stuffed into the player's backpack.
+        /// This is the same mechanism vanilla uses when a stack is dragged onto
+        /// the creative item picker. Only valid in creative game mode (the slot
+        /// is gated on <c>InventoryPlayerCreative.Accessible</c>).
+        /// </summary>
+        private void DiscardMouseSlotViaCreativeBlackHole(InventoryBase mouseInv, ItemSlot mouseCursor)
+        {
+            try
+            {
+                if (mouseCursor?.Itemstack == null) return;
+
+                int qty = mouseCursor.Itemstack.StackSize;
+                var creativeInv = capi.World.Player.InventoryManager
+                    .GetOwnInventory(GlobalConstants.creativeInvClassName) as InventoryBase;
+                if (creativeInv == null) return;
+
+                // Mirror server-side semantics on the client first so the UI and
+                // any subsequent slot reads stop seeing the stack immediately.
+                mouseCursor.Itemstack = null;
+                mouseCursor.MarkDirty();
+
+                var packet = new Packet_Client
+                {
+                    Id = 8,
+                    MoveItemstack = new Packet_MoveItemstack
+                    {
+                        Quantity = qty,
+                        SourceInventoryId = mouseInv.InventoryID,
+                        SourceSlot = 0,
+                        SourceLastChanged = mouseInv.lastChangedSinceServerStart,
+                        TargetInventoryId = creativeInv.InventoryID,
+                        TargetSlot = 99999, // ItemSlotBlackHole — the creative trash slot
+                        TargetLastChanged = creativeInv.lastChangedSinceServerStart,
+                        TabIndex = 0
+                    }
+                };
+                capi.Network.SendPacketClient(packet);
+            }
+            catch { /* harmless — failure leaves a stale mouse stack but UI still works */ }
+        }
+
+        /// <summary>
+        /// Clears the mouse cursor slot both client- and server-side. In creative
+        /// the server-side toolmode -1 handler doesn't consume from mouse, so a
+        /// stack lingers there until the player clicks somewhere — at which point
+        /// it gets dumped into inventory. We pre-empt that by force-clearing it
+        /// after each creative material add.
+        /// </summary>
+        private void ClearMouseSlot(int placeholderBlockId)
+        {
+            try
+            {
+                var mouseInv = capi.World.Player.InventoryManager
+                    .GetOwnInventory(GlobalConstants.mousecursorInvClassName) as InventoryBase;
+                if (mouseInv == null || mouseInv.Count == 0) return;
+                if (mouseInv[0] != null)
+                {
+                    mouseInv[0].Itemstack = null;
+                    mouseInv[0].MarkDirty();
+                }
+                SendCreativeStack(mouseInv, 0, null, placeholderBlockId);
+            }
+            catch { /* harmless — failure leaves a stale stack but UI still works */ }
+        }
+
+        private static Dictionary<int, byte> BuildBlockIdToSlotMap(BlockEntityChisel be)
+        {
+            var map = new Dictionary<int, byte>();
+            if (be?.BlockIds == null) return map;
+            for (int i = 0; i < be.BlockIds.Length && i < 255; i++)
+                if (be.BlockIds[i] != 0)
+                    map[be.BlockIds[i]] = (byte)i;
+            return map;
+        }
+
+        /// <summary>
+        /// Resolves the actual MaterialIds slot for an ADD op's palette color by
+        /// reading the chisel block's current state. Returns 0 (base material) if
+        /// the color is unmapped, the assigned block isn't registered, or the BE
+        /// isn't available.
+        /// </summary>
+        private byte ResolveAddMatIdx(ChiselOperation op)
+        {
+            var mapping = ActiveMapping;
+            if (mapping == null
+                || !mapping.TryGet(op.PaletteIdx, out AssetLocation blockLoc))
+                return 0;
+
+            var block = capi.World.GetBlock(blockLoc);
+            if (block == null || block.Id == 0) return 0;
+
+            // PRIMARY PATH: scan client BlockIds. This matches what was
+            // working before — when the local be.AddMaterial mirror succeeded,
+            // the slot is in BlockIds and we read it directly. Picking from
+            // blockPaletteToMatIdx first turned out to be RISKY: if the
+            // server rejected an AddMaterial (e.g. reach check failed mid-
+            // registration, or a material rule changed server-side), the
+            // map's predicted slot wouldn't exist server-side, and our ADD
+            // packet would target an invalid slot — making MAIN run gaps
+            // noticeably worse.
+            var be = capi.World.BlockAccessor.GetBlockEntity(op.Block) as BlockEntityChisel;
+            if (be?.BlockIds != null)
+            {
+                for (int i = 0; i < be.BlockIds.Length && i < 255; i++)
+                    if (be.BlockIds[i] == block.Id)
+                        return (byte)i;
+            }
+
+            // FALLBACK: trust the per-block map built by EnsureMaterialsForBlock.
+            // Only reached when client BlockIds doesn't contain the material —
+            // the specific divergence where local mirror threw (silent catch)
+            // but the server-side AddMaterial succeeded. The map's slot was
+            // computed from server-side BlockIds.Length AT TIME OF ADD, so
+            // it's the best client-side approximation of the server's slot.
+            if (blockPaletteToMatIdx.TryGetValue(op.Block, out var blockMap)
+                && blockMap.TryGetValue(op.PaletteIdx, out byte trustedSlot))
+            {
+                return trustedSlot;
+            }
+
+            return 0; // not registered anywhere — voxel stays as base
         }
 
         /// <summary>Quick check — does the chisel block at pos already have this material in its MaterialIds?</summary>
@@ -1520,8 +2991,6 @@ namespace AutomaticChiselling
         {
             capi.Logger.VerboseDebug("[AutoChisel] " + msg);
         }
-
-        private long lastChiselReminderMs;
 
         /// <summary>
         /// Sends the raw Packet_ToolMode with the given mode and target position.

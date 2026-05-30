@@ -35,6 +35,29 @@ namespace AutomaticChiselling
         /// </summary>
         public bool AdaptiveSpeed { get; set; } = true;
 
+        /// <summary>
+        /// Player picking range used by the reach guard, in blocks. The conveyor
+        /// pauses when the next target block is farther than this from the player's
+        /// eye so server-side packet drops don't desync progress. Vanilla VS default
+        /// is 4.5; we use a small buffer above to keep edge-case blocks reachable.
+        /// Ignored entirely in Creative / Spectator mode.
+        /// </summary>
+        public float ReachDistance { get; set; } = 4.5f;
+
+        /// <summary>UI language — applies to dialogs, HUD and chat from the mod.</summary>
+        public Lang.Language Language { get; set; } = Lang.Language.English;
+
+        /// <summary>
+        /// Halves ops-per-tick while the conveyor is running in "В блок"
+        /// (carve / preserve-surroundings) mode. Carve mode sends a REMOVE+ADD
+        /// pair per model voxel — 2× the packets — AND each ADD depends on
+        /// neighbouring voxel state, so a single dropped ADD can cascade into
+        /// more failures. Auto-throttle keeps far fewer packets in flight at
+        /// once, which dramatically reduces drops on busy MP servers.
+        /// Disable if your server is fast enough to handle the full rate.
+        /// </summary>
+        public bool CarveAutoThrottle { get; set; } = true;
+
         // === Singleton / persistence ===
 
         private static ModSettings _instance;
@@ -89,6 +112,9 @@ namespace AutomaticChiselling
             if (s.MaxOpsPerTickMP > 64) s.MaxOpsPerTickMP = 64;
             if (s.InitialOpsPerTickMP < 1) s.InitialOpsPerTickMP = 1;
             if (s.InitialOpsPerTickMP > s.MaxOpsPerTickMP) s.InitialOpsPerTickMP = s.MaxOpsPerTickMP;
+
+            if (s.ReachDistance < 1f) s.ReachDistance = 1f;
+            if (s.ReachDistance > 64f) s.ReachDistance = 64f;
             return s;
         }
     }
