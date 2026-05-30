@@ -1,8 +1,8 @@
 # Automatic Chiselling (AutoChisel)
 
-**Version:** 2.0.0 &nbsp;•&nbsp; **Side:** Client &nbsp;•&nbsp; **Game:** Vintage Story 1.21+
+**Version:** 3.1.0 &nbsp;•&nbsp; **Side:** Client &nbsp;•&nbsp; **Game:** Vintage Story 1.22+
 
-A client-side Vintage Story mod that **automatically chisels 3D voxel models** from `.vox` files or from built-in / scripted shape generators. Pick a model, aim at the world, and the mod drives your chisel for you — breaking blocks that are in the way, placing the material blocks, and carving voxel-by-voxel until the model matches what you saw in the hologram preview.
+A client-side Vintage Story mod that **automatically chisels 3D voxel models** from `.vox` files, imported 3D meshes (`.obj/.stl/.ply/.gltf/.glb`), plain images (pixel art), built-in / scripted shape generators, or chisel work copied straight out of the world. Pick a model, aim at the world, and the mod drives your chisel for you — breaking blocks that are in the way, placing the material blocks, and carving voxel-by-voxel until the model matches what you saw in the hologram preview.
 
 ---
 
@@ -21,14 +21,17 @@ Version 2.0 is a full rewrite around a GUI-first workflow. Key differences:
 | **Preview** | Block-grid highlights in the world | Translucent 3D **hologram** with custom animated gradient shader; optional block-grid mode |
 | **Progress** | Start-over on stop | Progress is saved to `autochisel/progress/` and survives game restarts; **auto-resumes** after world load if an unfinished run is found |
 | **HUD** | Chat messages only | Progress HUD with bar, ETA, pause/stop buttons |
-| **Generators** | None | Dedicated **Generators** tab with 10 built-in shapes (Sphere, Cube, Dome, Arch, Cylinder, Cone, Roof, Column, Tunnel, Wall) |
+| **Mesh import** | None | **Import Mesh** tab voxelizes `.obj`, `.stl`, `.ply`, `.gltf` and `.glb` with live 3D preview (resolution, interior fill, axis flips), colors from materials/textures or per-vertex RGB |
+| **Pixel art** | None | Built-in **Pixel Art** tab turns any `.png/.jpg/.bmp/.gif/.webp` into a colored chisel slab (palette size, thickness, silhouette backing, alignment) |
+| **Copy from world** | None | **Copy** tab samples existing chisel blocks between two corners into a reusable `.vox` (colors preserved) |
+| **Generators** | None | Dedicated **Generators** tab for user C# scripts, an online gallery link, and an AI-prompt helper |
 | **User scripts** | None | Drop a `.cs` file into `autochisel/scripts/` — compiled live via Roslyn, appears in the Generators tab on next dialog open |
-| **QR generator** | None | Built-in QR-code / text-stamp generator (configurable depth, backing, alignment, error-correction) |
+| **AI scripting** | None | One-click prompt + README export so Claude / ChatGPT / Gemini can write a generator for you |
 | **Rotation** | None | Rotate model around **Y** (arrow ←/→), tilt around **X** (↑/↓), roll around **Z** (Shift+←/→) |
 | **Material inventory** | Player must hold correct block | Mod auto-detects and switches to any mapped block in hotbar/backpack; prompts in chat if a block is missing |
 | **Throughput** | Fixed pace | Adaptive: speeds up after sustained success, backs off when server lag is detected; uses hierarchical brush sizes (8→4→2→1) |
-| **Partial blocks** | Re-chiseled from scratch | `CheckAndFixPartialBlock` reads the existing voxel state and only emits the diff |
-| **File structure** | `worldedit/` (shared with Worldedit mod) | Private `autochisel/{models,scripts,progress}/` root, clean separation |
+| **Reliability** | Re-chiseled from scratch on stop | Goal-aimed ops that land first try, plus a sync-then-verify pass that re-checks only touched blocks and corrects only genuine misses (won't re-flood the server) |
+| **File structure** | `worldedit/` (shared with Worldedit mod) | Private `autochisel/{models,scripts,progress,images,mesh_imports}/` root, clean separation |
 
 ---
 
@@ -58,6 +61,34 @@ The HUD shows progress %, remaining-time estimate, and **Pause** / **Stop** butt
    - Call the vanilla `AddMaterial` flow so the block entity has the correct `MaterialIds`.
    - Send per-voxel chisel packets with the right `materialIdx`.
    - Prompt you in chat if any required block is missing.
+
+### Import Mesh tab (3D models → voxels)
+
+1. Drop a 3D model into `autochisel/mesh_imports/`. Supported: `.obj` (+ `.mtl` + textures), `.stl`, `.ply`, `.gltf` and `.glb`.
+2. Press Z, open the **Import Mesh** tab, pick the file.
+3. Tweak resolution, interior fill, and axis flips — the 3D preview updates live (drag inside it to orbit).
+4. Save as a `.vox` into `autochisel/models/`, then chisel it like any other model.
+
+Color sources by format:
+- **OBJ / glTF / GLB** — material diffuse color (`Kd` / `baseColorFactor`) and textures (`map_Kd` / `baseColorTexture`, any format SkiaSharp decodes), sampled per UV and quantized to the palette via median-cut.
+- **PLY / glTF** — per-vertex RGB when present (no texture needed).
+- **STL** — colorless; the whole model chisels as whatever base block you hold.
+
+### Pixel Art tab (image → colored slab)
+
+1. Drop a `.png/.jpg/.bmp/.gif/.webp` into `autochisel/images/` (the **Open Folder** button jumps there).
+2. Press Z, open the **Pixel Art** tab, pick the image.
+3. Set max size, max colors, alpha cutoff, image thickness, backing thickness, and front/center/back alignment.
+4. Optionally auto-match the palette to in-game blocks (**Inventory** / **All blocks**), then **Generate · Save**.
+
+Transparent pixels become empty space; an optional backing layer follows the picture's silhouette so logos on transparent PNGs keep their shape.
+
+### Copy tab (world → voxel)
+
+1. Press Z, open the **Copy** tab, set a filename, click **Start copy mode** (the dialog closes).
+2. With an empty hand, right-click two opposite corners of the region to capture; a cube preview shows the selection.
+3. Left-click on land (or the Save button on the floating bar) to write the capture to `autochisel/models/`.
+4. Only chisel blocks contribute voxels (with their colors) — stairs/slabs/regular blocks become empty space. Re-stamp the captured sculpture anywhere via the Models tab.
 
 ### Hologram preview
 
@@ -91,13 +122,14 @@ All six hotkeys can be rebound from Vintage Story's **Controls → GUI or other 
 ### Generators tab
 
 1. Press Z, click the **Generators** tab.
-2. Pick a shape from the dropdown (Sphere, Cube, Dome, Arch, Cylinder, Cone, Roof, Column, Tunnel, Wall, QR Code, plus any user scripts).
+2. Browse the carousel of installed user scripts with the **< / >** arrows (the landing page links the online generator gallery and the AI helper).
 3. Adjust parameters (sliders, checkboxes, text input, dropdowns — depending on the generator).
-4. The preview renders live as you tweak.
-5. Click **Generate & Load** — the shape is loaded as if it were a `.vox` model, a hologram appears, and you can place it and start chiseling.
-6. Toggle **Save as .vox** to also write the shape to `autochisel/models/` so it reappears in the Models tab next time.
+4. The preview renders live as you tweak; generators that opt in also offer **Inventory / All blocks** color auto-pick.
+5. Click **Generate · Save** — the shape is written to `autochisel/models/` and appears in the Models tab. Generators that opt into load-on-generate also hand it straight to the chisel flow.
 
-Click **Open Folder** at the bottom of the dialog to jump to the `autochisel/` root in the OS file explorer.
+**No script for the shape you want?** The gallery landing page has a **"No script? Generate one with AI"** card: click **Open scripts folder** to grab `README.txt`, click **Copy AI prompt**, then paste both into Claude / ChatGPT / Gemini — it writes a generator you drop back into `autochisel/scripts/`.
+
+Click **Open Folder** at the bottom of the dialog to jump to the relevant folder (the `images` folder on the Pixel Art tab, otherwise the `autochisel/` root).
 
 ### User shape generators (C# scripts)
 
@@ -160,6 +192,10 @@ HUD buttons (bottom-right): **Start** • **Pause** • **Stop**.
     models/
       my_model.vox
       dragon.vox
+    mesh_imports/           ← drop .obj/.stl/.ply/.gltf/.glb here to import
+      figurine.obj
+    images/                 ← drop images here for the Pixel Art tab
+      logo.png
     scripts/
       README.txt            ← auto-regenerated on every launch
       MyGenerator.cs        ← your custom generator
@@ -168,22 +204,26 @@ HUD buttons (bottom-right): **Start** • **Pause** • **Stop**.
     material_mappings.json  ← persistent palette → block mappings
 ```
 
+> Upgrading from an older version? The old `obj_imports/` folder is automatically migrated to `mesh_imports/` on first launch.
+
 ---
 
 ## Known limits & tips
 
-- **Chisel block limit:** vanilla allows max 16 distinct materials per chisel block. If a block region needs more colors, the least-used ones fall back to the base material.
+- **Chisel block limit:** vanilla allows max 16 distinct materials per chisel block. If a block region needs more colors, the mod keeps the most-used 15 and remaps the rest to the nearest match — no holes.
 - **Inventory requirements:** the mod can only carve if the required blocks are actually in your hotbar or backpack. Keep a stack of each mapped block on you.
 - **Server latency:** the adaptive throttle detects lag and slows down automatically. On multiplayer you may see lower throughput than singleplayer.
+- **Big models / verification:** after the main pass the mod waits for the server to finish applying before verifying, then corrects only genuine misses — so even large models finish cleanly without re-flooding the (even integrated singleplayer) server.
 - **Model size:** very large models (> 1 M voxels) work but preview and generation are slower; prefer breaking big builds into several `.vox` files.
 - **Overlapping model footprint:** if the model lands on top of existing chisel blocks, Phase 1 may break them. Pick an empty area or use the hologram to check placement.
+- **STL is colorless:** STL carries no color, so an imported STL chisels entirely as the base block you hold.
 
 ---
 
 ## Credits
 
 - Original Automatic Chiselling — **Skif_97**
-- v2.0 GUI, generators, multi-color, scripting, hologram, persistence, rotations — Community contributions
+- v2.x GUI, multi-color, generators & scripting, hologram, persistence, rotations, mesh import (OBJ/STL/PLY/glTF/GLB), Pixel Art tab, world-copy, AI script helper, server-safe verification — Community contributions
 
 
 Licensed as a standalone VS mod; see repository for exact terms.
