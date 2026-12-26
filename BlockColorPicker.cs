@@ -449,7 +449,7 @@ namespace AutomaticChiselling
             ICoreClientAPI capi, MaterialMapping mapping, IList<byte> usedIndices)
         {
             var overrideP = new byte[256][];
-            if (capi == null || mapping == null || mapping.IsEmpty || usedIndices == null)
+            if (capi?.World == null || mapping == null || mapping.IsEmpty || usedIndices == null)
                 return overrideP;
             var pos = PlayerSamplePos(capi);
             foreach (byte pIdx in usedIndices)

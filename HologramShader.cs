@@ -1,4 +1,4 @@
-using Vintagestory.API.Client;
+﻿using Vintagestory.API.Client;
 
 namespace AutomaticChiselling
 {
@@ -73,8 +73,8 @@ void main()
     float offset = uTime * uSpeedBlocksPerSec / max(uHeight, 0.0001);
     float tGrad = abs(fract(phase + offset) * 2.0 - 1.0);
     vec3 dynamicColor = mix(uColorA, uColorB, tGrad);
-    vec4 finalColor = vec4(dynamicColor, color.a);
-    finalColor.rgb *= brightness;
+    float pulse = 0.6 + 0.1 * sin(uTime * 4.0);
+    vec4 finalColor = vec4(dynamicColor * brightness, pulse);
     fragColor = finalColor;
 }
 ";

@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using Cairo;
 using Vintagestory.API.Client;
 
@@ -7,12 +7,14 @@ namespace AutomaticChiselling
     /// <summary>
     /// HUD shown during copy mode. Top-of-screen bar in the same visual style as
     /// ProgressHud, but the centre slot displays the current selection block-count
-    /// (instead of % progress) and the action button is "Save" (instead of Pause).
+    /// (instead of % progress) and the action button is "Done" (instead of Pause).
     /// </summary>
     public class CopyModeHud : HudElement
     {
         private CopyModeState state = CopyModeState.Inactive;
         private int blockCount;
+        private bool saving;
+        private int savePercent;
 
         public Action OnSaveClicked;
         public Action OnCancelClicked;
@@ -26,6 +28,8 @@ namespace AutomaticChiselling
         {
             this.state = state;
             this.blockCount = blockCount;
+            saving = false;
+            savePercent = 0;
             ComposeHud();
             if (!IsOpened()) TryOpen();
         }
@@ -34,6 +38,18 @@ namespace AutomaticChiselling
         {
             this.state = state;
             this.blockCount = blockCount;
+            saving = false;
+            savePercent = 0;
+            if (mouseHeld) { deferredRecompose = true; return; }
+            ComposeHud();
+        }
+
+        public void ShowSaving(int processed, int total)
+        {
+            int pct = total > 0 ? (int)Math.Min(100L, (long)processed * 100L / total) : 0;
+            if (saving && pct == savePercent) return;
+            saving = true;
+            savePercent = pct;
             if (mouseHeld) { deferredRecompose = true; return; }
             ComposeHud();
         }
@@ -42,6 +58,8 @@ namespace AutomaticChiselling
         {
             state = CopyModeState.Inactive;
             blockCount = 0;
+            saving = false;
+            savePercent = 0;
             TryClose();
         }
 
@@ -64,13 +82,14 @@ namespace AutomaticChiselling
 
             try
             {
-                // Layout mirrors ProgressHud exactly: [hint] [count panel] [Save] [Cancel]
+                // Layout mirrors ProgressHud exactly: [hint] [count panel] [Done] [Cancel]
                 // Button widths sized for the longest Russian translations
-                // ("Сохранить" / "Отмена") plus the gap is wider so the two
+                // ("Готово" / "Отмена") plus the gap is wider so the two
                 // buttons don't visually touch each other (the previous 6px
                 // BTN_GAP collapsed to almost nothing when the localised text
                 // pushed both buttons to their full width).
                 const double H        = 28;
+                const double HINT_W   = 176;
                 const double BAR_W    = 250;
                 const double BTN1_W   = 100;
                 const double BTN_GAP  = 12;
@@ -78,10 +97,8 @@ namespace AutomaticChiselling
                 const double GAP      = 10;
                 const double PAD      = 12;
 
-                const double SIDE_W = BTN1_W + BTN_GAP + BTN2_W;
-
                 double hintX = 0;
-                double barX  = hintX + SIDE_W + GAP;
+                double barX  = hintX + HINT_W + GAP;
                 double btn1X = barX  + BAR_W  + GAP;
                 double btn2X = btn1X + BTN1_W + BTN_GAP;
 
@@ -89,7 +106,7 @@ namespace AutomaticChiselling
                     .WithAlignment(EnumDialogArea.CenterTop)
                     .WithFixedOffset(0, 60);
 
-                var hintBounds = ElementBounds.Fixed(hintX, 0, SIDE_W, H);
+                var hintBounds = ElementBounds.Fixed(hintX, 0, HINT_W, H);
                 var barBounds  = ElementBounds.Fixed(barX,  0, BAR_W,  H);
                 var btn1Bounds = ElementBounds.Fixed(btn1X, 0, BTN1_W, H);
                 var btn2Bounds = ElementBounds.Fixed(btn2X, 0, BTN2_W, H);
@@ -98,16 +115,19 @@ namespace AutomaticChiselling
                 bgBounds.BothSizing = ElementSizing.FitToChildren;
                 bgBounds.WithChildren(hintBounds, barBounds, btn1Bounds, btn2Bounds);
 
-                bool canSave = state == CopyModeState.Selected && blockCount > 0;
+                bool canSave = !saving && state == CopyModeState.Selected && blockCount > 0;
 
-                Composers["autochisel_copyhud"] = capi.Gui
+                var compo = capi.Gui
                     .CreateCompo("autochisel_copyhud", dialogBounds)
-                    .BeginChildElements(bgBounds)
+                    .AddStaticCustomDraw(bgBounds, DrawVoxelPanelBg)
+                    .BeginChildElements(bgBounds);
+                Composers["autochisel_copyhud"] = compo
                     .AddStaticCustomDraw(hintBounds, DrawHintText)
                     .AddStaticCustomDraw(barBounds, DrawCountPanel)
-                    .AddSmallButton(Lang.T("Save"),   OnSaveBtn,   btn1Bounds,
-                        canSave ? EnumButtonStyle.Normal : EnumButtonStyle.Small, "btnSave")
-                    .AddSmallButton(Lang.T("Cancel"), OnCancelBtn, btn2Bounds, EnumButtonStyle.Small, "btnCancel")
+                    .AddVoxelButton(capi, Lang.T("Done"), OnSaveBtn, btn1Bounds, "btnSave",
+                        VoxelButtonStyle.Primary, 13f, false, canSave)
+                    .AddVoxelButton(capi, Lang.T("Cancel"), OnCancelBtn, btn2Bounds, "btnCancel",
+                        VoxelButtonStyle.Normal, 13f)
                     .EndChildElements()
                     .Compose();
             }
@@ -117,8 +137,15 @@ namespace AutomaticChiselling
             }
         }
 
+        private void DrawVoxelPanelBg(Context ctx, ImageSurface surface, ElementBounds bounds)
+        {
+            VoxelTheme.DrawChrome(capi, ctx, bounds.bgDrawX, bounds.bgDrawY, bounds.OuterWidth, bounds.OuterHeight,
+                "", false, 0, false, false);
+        }
+
         private string BuildHint()
         {
+            if (saving) return Lang.T("Working…");
             switch (state)
             {
                 case CopyModeState.WaitingFirst:  return Lang.T("RMB: corner 1");
@@ -132,57 +159,34 @@ namespace AutomaticChiselling
         {
             string text = BuildHint();
             if (string.IsNullOrEmpty(text)) return;
-            ctx.SelectFontFace("Sans", FontSlant.Normal, FontWeight.Bold);
-            ctx.SetFontSize(GuiElement.scaled(14));
+            UiFonts.SelectMono(ctx, FontWeight.Bold);
+            ctx.SetFontSize(GuiElement.scaled(13));
             var ext = ctx.TextExtents(text);
-            const double RIGHT_GAP = 4;
-            double tx = bounds.drawX + bounds.InnerWidth - ext.Width - ext.XBearing - RIGHT_GAP;
+            double tx = bounds.drawX + (bounds.InnerWidth - ext.Width) / 2 - ext.XBearing;
             double ty = bounds.drawY + (bounds.InnerHeight - ext.Height) / 2 - ext.YBearing;
-            ctx.SetSourceRGBA(0, 0, 0, 0.55); ctx.MoveTo(tx + 1, ty + 1); ctx.ShowText(text);
-            ctx.SetSourceRGBA(1, 1, 1, 0.92); ctx.MoveTo(tx,     ty);     ctx.ShowText(text);
+            VoxelTheme.SetColor(ctx, 17, 31, 32, 0.95); ctx.MoveTo(tx, ty + GuiElement.scaled(2)); ctx.ShowText(text);
+            VoxelTheme.SetColor(ctx, 253, 240, 205, 1); ctx.MoveTo(tx, ty); ctx.ShowText(text);
         }
 
         private void DrawCountPanel(Context ctx, ImageSurface surface, ElementBounds bounds)
         {
             double x = bounds.drawX, y = bounds.drawY;
             double w = bounds.InnerWidth, h = bounds.InnerHeight;
-            double r = Math.Min(4, h / 2);
+            VoxelTheme.DrawInset(ctx, x + 2, y + 2, w - 4, h - 4);
 
-            // Track (same charcoal as ProgressHud)
-            ctx.SetSourceRGBA(0.07, 0.07, 0.09, 0.90);
-            RoundRect(ctx, x, y, w, h, r);
-            ctx.Fill();
-
-            // Outline
-            ctx.SetSourceRGBA(0.55, 0.55, 0.60, 0.55);
-            RoundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, r);
-            ctx.LineWidth = 1; ctx.Stroke();
-
-            // Label: "N blocks selected" or "—"
             string label;
-            if (state == CopyModeState.WaitingFirst) label = Lang.T("no selection yet");
+            if (saving) label = savePercent + "%";
+            else if (state == CopyModeState.WaitingFirst) label = Lang.T("no selection yet");
             else if (blockCount == 0)                label = "—";
             else                                     label = string.Format(Lang.T("{0} block(s) selected"), blockCount);
 
-            ctx.SelectFontFace("Sans", FontSlant.Normal, FontWeight.Bold);
-            ctx.SetFontSize(GuiElement.scaled(13));
+            UiFonts.SelectMono(ctx, FontWeight.Bold);
+            ctx.SetFontSize(GuiElement.scaled(12));
             var ext = ctx.TextExtents(label);
             double tx = x + (w - ext.Width) / 2 - ext.XBearing;
             double ty = y + (h - ext.Height) / 2 - ext.YBearing;
-            ctx.SetSourceRGBA(0, 0, 0, 0.55); ctx.MoveTo(tx + 1, ty + 1); ctx.ShowText(label);
-            ctx.SetSourceRGBA(1, 1, 1, 0.95); ctx.MoveTo(tx,     ty);     ctx.ShowText(label);
-        }
-
-        private static void RoundRect(Context ctx, double x, double y, double w, double h, double r)
-        {
-            if (w < 2 * r) r = w / 2;
-            if (h < 2 * r) r = h / 2;
-            ctx.NewPath();
-            ctx.Arc(x + w - r, y + r,     r, -Math.PI / 2, 0);
-            ctx.Arc(x + w - r, y + h - r, r, 0, Math.PI / 2);
-            ctx.Arc(x + r,     y + h - r, r, Math.PI / 2, Math.PI);
-            ctx.Arc(x + r,     y + r,     r, Math.PI, 3 * Math.PI / 2);
-            ctx.ClosePath();
+            VoxelTheme.SetColor(ctx, 17, 31, 32, 0.95); ctx.MoveTo(tx, ty + GuiElement.scaled(2)); ctx.ShowText(label);
+            VoxelTheme.SetColor(ctx, 253, 240, 205, 1); ctx.MoveTo(tx, ty); ctx.ShowText(label);
         }
 
         private bool OnSaveBtn()   { OnSaveClicked?.Invoke();   return true; }

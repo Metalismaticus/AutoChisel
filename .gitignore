@@ -1,0 +1,23 @@
+# Local tooling and credentials
+/.claude/
+/.codex/
+/.codegraph/
+/.agent-work/
+/.mcp.json
+.env
+.env.*
+.vs/
+*.user
+
+# Build output and local packages
+[Bb]in/
+[Oo]bj/
+/dist/
+/AutoChisel-backups/
+/visual-test/
+/stage.bin
+/AutoChisel-ModDB.html
+/*.zip
+*.log
+*.dll
+*.pdb

@@ -17,12 +17,14 @@ namespace AutomaticChiselling
     {
         public string Name => Lang.T("Pixel art image");
         public string Description => Lang.T(
-            "Drop a PNG / JPG / BMP / GIF / WebP into autochisel/images/, pick it below, " +
-            "set thickness / backing / alignment, then Generate. Pixels are quantised to " +
-            "the chosen number of colours; transparent pixels become empty space. Use the " +
-            "color-pick buttons to auto-match the palette to in-game blocks before saving.");
+            "Drop a PNG / JPG / BMP / GIF / WebP into autochisel/images/, pick it in the " +
+            "gallery or rail, and tune thickness, backing and alignment. Pixels are " +
+            "quantised to the chosen colours; transparent pixels become empty space. Use " +
+            "the Materials button to assign palette colours to in-game blocks before " +
+            "creating the .vox model.");
 
         public string AssetFolderName => "images";
+        public string Icon => "image";
         public GeneratorAction Action => GeneratorAction.Save;
         public bool SupportsColorPicker => true;
 
@@ -34,12 +36,8 @@ namespace AutomaticChiselling
         {
             get
             {
-                string[] paths = GeneratorAssets.ListFiles("images");
-                var supported = new[] { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp" };
-                var names = paths
-                    .Where(p => supported.Contains(Path.GetExtension(p).ToLowerInvariant()))
+                string[] names = GeneratorAssets.ListImages()
                     .Select(Path.GetFileName)
-                    .OrderBy(n => n)
                     .ToArray();
 
                 string[] dropdownVals;
@@ -163,8 +161,7 @@ namespace AutomaticChiselling
                     for (int slot = 1; slot < 255; slot++)
                     {
                         var pe = palette[slot];
-                        bool empty = pe == null || (pe[0] == 180 && pe[1] == 180 && pe[2] == 180);
-                        if (empty)
+                        if (pe == null)
                         {
                             palette[slot] = new byte[] { 90, 90, 90, 255 };
                             backingIdx = (byte)slot;
@@ -234,7 +231,7 @@ namespace AutomaticChiselling
         }
 
         // Median-cut palette (Heckbert) — same as the mesh importer uses.
-        private static byte[][] MedianCutPalette(List<int> allColors, int maxColors)
+        internal static byte[][] MedianCutPalette(List<int> allColors, int maxColors)
         {
             var palette = new byte[256][];
             for (int i = 0; i < 256; i++)

@@ -108,6 +108,15 @@ namespace AutomaticChiselling
         string AssetFolderName => null;
 
         /// <summary>
+        /// Optional icon name from the built-in vector icon set (for example
+        /// "cube", "hammer", "image", "blocks", "folder", "star", "copy",
+        /// "palette", "grid", "import", "mouse", "time", "gear", "rotate",
+        /// "home", "sort"). Return null or an unknown name to use the default
+        /// generator icon.
+        /// </summary>
+        string Icon => null;
+
+        /// <summary>
         /// Picks the action button on the Generators tab. Default is Save —
         /// just persist the .vox and let the player load it from Models tab
         /// when they're ready. Override to SaveAndLoad if your generator should
@@ -164,6 +173,48 @@ namespace AutomaticChiselling
             string folder = FolderPath(name);
             if (!System.IO.Directory.Exists(folder)) return new string[0];
             return System.IO.Directory.GetFiles(folder, searchPattern);
+        }
+
+        private static readonly string[] ImageExtensions = { ".png", ".jpg", ".jpeg", ".bmp", ".gif", ".webp" };
+
+        /// <summary>True for supported raster image extensions (.png/.jpg/.jpeg/.bmp/.gif/.webp).</summary>
+        internal static bool IsSupportedImagePath(string path)
+        {
+            if (string.IsNullOrWhiteSpace(path)) return false;
+            string ext = System.IO.Path.GetExtension(path);
+            for (int i = 0; i < ImageExtensions.Length; i++)
+                if (string.Equals(ext, ImageExtensions[i], System.StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
+        }
+
+        /// <summary>Lists supported image files in autochisel/images/, sorted by path.</summary>
+        public static string[] ListImages()
+        {
+            return ListImagesInFolder(FolderPath("images"));
+        }
+
+        /// <summary>Lists supported image files directly in a folder (no symlinks), sorted ignoring case.</summary>
+        internal static string[] ListImagesInFolder(string folder)
+        {
+            if (string.IsNullOrWhiteSpace(folder)) return new string[0];
+            try
+            {
+                if (!System.IO.Directory.Exists(folder)) return new string[0];
+                var images = new List<string>();
+                foreach (string path in System.IO.Directory.GetFiles(folder))
+                {
+                    if (!IsSupportedImagePath(path)) continue;
+                    try
+                    {
+                        if ((System.IO.File.GetAttributes(path) & System.IO.FileAttributes.ReparsePoint) != 0) continue;
+                    }
+                    catch { continue; }
+                    images.Add(path);
+                }
+                images.Sort(System.StringComparer.OrdinalIgnoreCase);
+                return images.ToArray();
+            }
+            catch { return new string[0]; }
         }
 
         private static string SanitizeFolderName(string name)

@@ -58,6 +58,24 @@ namespace AutomaticChiselling
         /// </summary>
         public bool CarveAutoThrottle { get; set; } = true;
 
+        /// <summary>
+        /// Saved splitter proportion (left pane / dialog width) shared by every browser tab
+        /// and the embedded material page. Clamped to the valid pane range on load/save.
+        /// </summary>
+        public float PaneSplitRatio { get; set; } = (float)SharedUi.DefaultPaneRatio;
+
+        // VOX Studio AI UX defaults. Secrets are never persisted here.
+        public string VoxAiMethod { get; set; } = "api";
+        public int VoxAiWidth { get; set; } = 16;
+        public int VoxAiHeight { get; set; } = 16;
+        public int VoxAiDepth { get; set; } = 16;
+        public bool VoxAiSizeInBlocks { get; set; }
+        public string VoxAiStyle { get; set; } = "auto";
+        public int VoxAiDetail { get; set; } = 5;
+        public int VoxAiColors { get; set; } = 24;
+        public bool VoxAiLocalConsent { get; set; }
+        public bool VoxMcpAutoStart { get; set; }
+
         // === Singleton / persistence ===
 
         private static ModSettings _instance;
@@ -115,6 +133,20 @@ namespace AutomaticChiselling
 
             if (s.ReachDistance < 1f) s.ReachDistance = 1f;
             if (s.ReachDistance > 64f) s.ReachDistance = 64f;
+            if (float.IsNaN(s.PaneSplitRatio) || float.IsInfinity(s.PaneSplitRatio) || s.PaneSplitRatio <= 0f)
+                s.PaneSplitRatio = (float)SharedUi.DefaultPaneRatio;
+            s.PaneSplitRatio = (float)Math.Max(SharedUi.DefaultPaneRatio,
+                Math.Min(SharedUi.MaxPaneRatio, s.PaneSplitRatio));
+
+            if (s.VoxAiMethod != "local" && s.VoxAiMethod != "api" && s.VoxAiMethod != "mcp" && s.VoxAiMethod != "manual")
+                s.VoxAiMethod = "api";
+            int maxDim = PromptShapeGenerator.MaxDimension;
+            s.VoxAiWidth = Math.Max(1, Math.Min(maxDim, s.VoxAiWidth));
+            s.VoxAiHeight = Math.Max(1, Math.Min(maxDim, s.VoxAiHeight));
+            s.VoxAiDepth = Math.Max(1, Math.Min(maxDim, s.VoxAiDepth));
+            if (string.IsNullOrEmpty(s.VoxAiStyle)) s.VoxAiStyle = "auto";
+            s.VoxAiDetail = Math.Max(1, Math.Min(10, s.VoxAiDetail));
+            s.VoxAiColors = Math.Max(2, Math.Min(PromptShapeGenerator.MaxColors, s.VoxAiColors));
             return s;
         }
     }

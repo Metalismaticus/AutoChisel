@@ -20,6 +20,9 @@ namespace AutomaticChiselling
         /// (single-model export) or if this model isn't referenced by any nSHP.
         /// </summary>
         public int WorldX, WorldY, WorldZ;
+
+        /// <summary>Block offset of this model for ACBA v2 tiled block-aligned files.</summary>
+        public int OffsetBlocksX, OffsetBlocksY, OffsetBlocksZ;
     }
 
     public struct VoxVoxel
@@ -78,6 +81,8 @@ namespace AutomaticChiselling
         // written by CopyModeManager. Tells the loader to skip both the
         // MagicaVoxel halfsize-centering step and the bbox normalization so
         // the model lands with its original sub-block offsets preserved.
+        // Version 2 additionally carries per-model block offsets for tiled
+        // selections larger than a single 256-voxel .vox model.
         public bool IsBlockAligned = false;
 
         // Scene-graph tables — populated during parsing, consumed in ResolveSceneGraph.
@@ -147,6 +152,11 @@ namespace AutomaticChiselling
                 );
             }
 
+            var stream = reader.BaseStream;
+            long streamLength = stream.Length;
+            if (streamLength - stream.Position < 8)
+                throw new InvalidDataException("Truncated .vox header");
+
             // Read header: "VOX " + version
             string magic = Encoding.ASCII.GetString(reader.ReadBytes(4));
             if (magic != "VOX ")
@@ -154,6 +164,8 @@ namespace AutomaticChiselling
 
             int version = reader.ReadInt32(); // Usually 150 or 200
 
+            if (streamLength - stream.Position < 12)
+                throw new InvalidDataException("Truncated MAIN chunk header");
             // Read MAIN chunk
             string mainId = Encoding.ASCII.GetString(reader.ReadBytes(4));
             if (mainId != "MAIN")
@@ -161,52 +173,80 @@ namespace AutomaticChiselling
 
             int mainContentSize = reader.ReadInt32();
             int mainChildrenSize = reader.ReadInt32();
+            if (mainContentSize < 0 || mainChildrenSize < 0)
+                throw new InvalidDataException("Invalid MAIN chunk size");
 
-            // Skip main content (usually 0)
-            if (mainContentSize > 0)
-                reader.ReadBytes(mainContentSize);
+            // Validate MAIN bounds before seeking past content or parsing children.
+            long mainChildrenStart = (long)stream.Position + mainContentSize;
+            long endPos = mainChildrenStart + mainChildrenSize;
+            if (mainChildrenStart > streamLength || endPos > streamLength)
+                throw new InvalidDataException("MAIN chunk exceeds file bounds");
+            stream.Position = mainChildrenStart;
 
             // Parse children chunks
             VoxModel currentModel = null;
-            long endPos = reader.BaseStream.Position + mainChildrenSize;
-
-            while (reader.BaseStream.Position < endPos)
+            var blockOffsets = new List<(int X, int Y, int Z)>();
+            bool acbaV2 = false;
+            byte[] xyzBuffer = null;
+            while (stream.Position < endPos)
             {
-                if (reader.BaseStream.Position + 12 > reader.BaseStream.Length)
-                    break;
+                long headerStart = stream.Position;
+                if (endPos - headerStart < 12 || streamLength - headerStart < 12)
+                    throw new InvalidDataException("Truncated chunk header in MAIN");
 
                 string chunkId = Encoding.ASCII.GetString(reader.ReadBytes(4));
                 int contentSize = reader.ReadInt32();
                 int childrenSize = reader.ReadInt32();
-                long chunkStart = reader.BaseStream.Position;
+                if (contentSize < 0 || childrenSize < 0)
+                    throw new InvalidDataException("Invalid size for chunk " + chunkId);
+                long chunkStart = stream.Position;
+                long contentEnd = chunkStart + contentSize;
+                long chunkEnd = contentEnd + childrenSize;
+                if (contentEnd > endPos || chunkEnd > endPos || chunkEnd > streamLength)
+                    throw new InvalidDataException("Chunk " + chunkId + " exceeds MAIN bounds");
 
                 switch (chunkId)
                 {
                     case "SIZE":
+                        if (contentSize < 12)
+                            throw new InvalidDataException("Truncated SIZE chunk");
                         currentModel = new VoxModel();
                         currentModel.SizeX = reader.ReadInt32();
                         currentModel.SizeY = reader.ReadInt32();
                         currentModel.SizeZ = reader.ReadInt32();
                         break;
-
                     case "XYZI":
+                        if (contentSize < 4)
+                            throw new InvalidDataException("Truncated XYZI chunk");
                         if (currentModel == null)
                             currentModel = new VoxModel();
-
                         int numVoxels = reader.ReadInt32();
-                        for (int i = 0; i < numVoxels; i++)
+                        if (numVoxels < 0 || contentSize != 4L + 4L * numVoxels)
+                            throw new InvalidDataException("Invalid XYZI chunk size");
+                        var voxels = new List<VoxVoxel>(numVoxels);
+                        if (xyzBuffer == null) xyzBuffer = new byte[65536];
+                        int remaining = numVoxels * 4;
+                        while (remaining > 0)
                         {
-                            byte x = reader.ReadByte();
-                            byte y = reader.ReadByte();
-                            byte z = reader.ReadByte();
-                            byte colorIdx = reader.ReadByte();
-                            currentModel.Voxels.Add(new VoxVoxel(x, y, z, colorIdx));
+                            int want = Math.Min(xyzBuffer.Length, remaining);
+                            int got = 0;
+                            while (got < want)
+                            {
+                                int read = reader.Read(xyzBuffer, got, want - got);
+                                if (read <= 0) throw new EndOfStreamException();
+                                got += read;
+                            }
+                            for (int i = 0; i < got; i += 4)
+                                voxels.Add(new VoxVoxel(xyzBuffer[i], xyzBuffer[i + 1], xyzBuffer[i + 2], xyzBuffer[i + 3]));
+                            remaining -= got;
                         }
+                        currentModel.Voxels = voxels;
                         result.Models.Add(currentModel);
                         currentModel = null;
                         break;
-
                     case "RGBA":
+                        if (contentSize < 1024)
+                            throw new InvalidDataException("Truncated RGBA chunk");
                         // Custom palette: 256 entries (index 0 is unused, indices shifted by 1)
                         for (int i = 0; i < 256; i++)
                         {
@@ -220,37 +260,71 @@ namespace AutomaticChiselling
                             result.Palette[idx] = new VoxColor(r, g, b, a);
                         }
                         break;
-
                     case "ACBA":
-                        // AutoChisel Block-Aligned marker — content irrelevant,
-                        // its presence flips the loader path. We skip the
-                        // contents (could be a version int or empty).
+                        // AutoChisel Block-Aligned marker. Version 1 is just
+                        // the marker int; version 2 adds model count and
+                        // (offsetX, offsetY, offsetZ) block offsets per model.
                         result.IsBlockAligned = true;
                         if (contentSize > 0)
-                            reader.ReadBytes(contentSize);
+                        {
+                            if (contentSize < 4)
+                                throw new InvalidDataException("Truncated ACBA chunk");
+                            int acbaVersion = reader.ReadInt32();
+                            if (acbaVersion >= 2)
+                            {
+                                if (contentSize < 8)
+                                    throw new InvalidDataException("Truncated ACBA v2 chunk");
+                                int count = reader.ReadInt32();
+                                if (count < 0 || 8L + 12L * count != contentSize)
+                                    throw new InvalidDataException("ACBA v2 size does not match model count");
+                                blockOffsets.Clear();
+                                for (int i = 0; i < count; i++)
+                                {
+                                    int ox = reader.ReadInt32();
+                                    int oy = reader.ReadInt32();
+                                    int oz = reader.ReadInt32();
+                                    blockOffsets.Add((ox, oy, oz));
+                                }
+                                acbaV2 = true;
+                            }
+                        }
                         break;
-
                     case "nTRN":
                         ReadTransformNode(reader, result);
                         break;
-
                     case "nGRP":
                         ReadGroupNode(reader, result);
                         break;
-
                     case "nSHP":
                         ReadShapeNode(reader, result);
                         break;
-
                     default:
                         // Skip unknown chunks (nLAY, MATL, rOBJ, IMAP, etc.)
                         break;
                 }
 
+                if (stream.Position > contentEnd)
+                    throw new InvalidDataException("Chunk " + chunkId + " exceeds its content bounds");
+                long nextPos = contentEnd + childrenSize;
+                if (nextPos <= headerStart)
+                    throw new InvalidDataException("Chunk " + chunkId + " does not advance");
                 // Ensure we advance past this chunk's content + children
-                reader.BaseStream.Position = chunkStart + contentSize + childrenSize;
+                stream.Position = nextPos;
             }
 
+            if (acbaV2)
+            {
+                if (blockOffsets.Count != result.Models.Count)
+                    throw new InvalidDataException(
+                        $"ACBA v2 model count {blockOffsets.Count} does not match {result.Models.Count} models");
+                for (int i = 0; i < blockOffsets.Count; i++)
+                {
+                    var m = result.Models[i];
+                    m.OffsetBlocksX = blockOffsets[i].X;
+                    m.OffsetBlocksY = blockOffsets[i].Y;
+                    m.OffsetBlocksZ = blockOffsets[i].Z;
+                }
+            }
             // If the file has a scene graph, walk it and stamp each model with its
             // resolved world translation. Files with no nTRN/nGRP/nSHP chunks
             // (old single-model exports) leave WorldX/Y/Z at their default zeros.

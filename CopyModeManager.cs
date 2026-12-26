@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.IO;
 using Vintagestory.API.Client;
@@ -25,6 +25,16 @@ namespace AutomaticChiselling
     {
         private readonly ICoreClientAPI capi;
         private static int hCopySelectionID = 510;
+        private CopySaveJob activeSaveJob;
+        private string activeSaveTmpPath;
+        private string activeSaveOutPath;
+        private string activeSaveFileName;
+
+        public bool IsSaving => activeSaveJob != null;
+        public int SaveProcessedBlocks => activeSaveJob == null ? 0
+            : (int)Math.Min(int.MaxValue, activeSaveJob.ProcessedBlocks);
+        public int SaveTotalBlocks => activeSaveJob == null ? 0
+            : (int)Math.Min(int.MaxValue, activeSaveJob.TotalBlocks);
 
         public CopyModeState State { get; private set; } = CopyModeState.Inactive;
         public BlockPos CornerA { get; private set; }
@@ -65,6 +75,7 @@ namespace AutomaticChiselling
 
         public void Arm()
         {
+            CancelSave();
             State = CopyModeState.WaitingFirst;
             CornerA = null;
             CornerB = null;
@@ -74,6 +85,7 @@ namespace AutomaticChiselling
 
         public void Cancel()
         {
+            CancelSave();
             State = CopyModeState.Inactive;
             CornerA = null;
             CornerB = null;
@@ -84,7 +96,7 @@ namespace AutomaticChiselling
         /// <summary>RMB was pressed in copy mode — set/replace corners.</summary>
         public void OnRightClick(BlockPos pos)
         {
-            if (pos == null) return;
+            if (pos == null || IsSaving) return;
 
             switch (State)
             {
@@ -116,147 +128,318 @@ namespace AutomaticChiselling
         /// </summary>
         public string SaveSelection(out string error, out MaterialMapping mapping)
         {
-            error = null;
             mapping = null;
+            if (!StartSave(out error)) return null;
+            string fname = null;
+            while (!PumpSave(60000, out fname, out error, out mapping)) { }
+            return fname;
+        }
+
+        /// <summary>Starts a time-budgeted save; call PumpSave from the game tick.</summary>
+        public bool StartSave(out string error)
+        {
+            error = null;
+            if (activeSaveJob != null)
+            {
+                error = "A copy save is already in progress.";
+                return false;
+            }
             if (State != CopyModeState.Selected || CornerA == null || CornerB == null)
             {
                 error = "No selection to save.";
-                return null;
+                return false;
             }
 
+            string tmpPath = null;
             try
             {
-                var shape = ExtractShape(out int chiselBlocksFound, out var paletteToBlock);
-                if (shape == null || chiselBlocksFound == 0)
-                {
-                    error = "No chisel blocks in selection.";
-                    return null;
-                }
+                var bounds = GetSelectionBounds();
+                if (bounds == null) throw new InvalidOperationException("No selection to save.");
+                var (min, max) = bounds.Value;
+                int blocksX = checked(max.X - min.X + 1);
+                int blocksY = checked(max.Y - min.Y + 1);
+                int blocksZ = checked(max.Z - min.Z + 1);
 
                 string baseName = SanitizeFilename(string.IsNullOrWhiteSpace(PendingFilename) ? "copy" : PendingFilename);
-                string stamp = DateTime.Now.ToString("yyyyMMdd-HHmmss");
-                string fname = $"{baseName}-{stamp}.vox";
-
-                string dir = ModPaths.Models;
-                if (!Directory.Exists(dir)) Directory.CreateDirectory(dir);
-
-                string outPath = Path.Combine(dir, fname);
-                // Block-aligned: keep each voxel at its original sub-block
-                // offset inside the selection's chisel blocks. Without this
-                // the loader normalises the bbox min to (0,0,0) and the
-                // pasted model snaps to the corner of its envelope, losing
-                // whatever centred / offset placement the original had.
-                VoxFileWriter.Write(outPath, shape, blockAligned: true);
-
-                // Build a MaterialMapping from the per-palette block codes we collected.
-                // Caller persists this so the model loads pre-mapped, skipping the
-                // assignment dialog entirely.
-                if (paletteToBlock != null && paletteToBlock.Count > 0)
-                {
-                    mapping = new MaterialMapping();
-                    foreach (var kv in paletteToBlock)
-                        mapping.Assign(kv.Key, kv.Value);
-                }
-
-                Cancel();
-                return fname;
+                string outPath = ModPaths.UniqueModelPath(baseName, out string fname);
+                tmpPath = outPath + ".tmp";
+                var job = new CopySaveJob(this, capi, min, max, blocksX, blocksY, blocksZ, tmpPath);
+                activeSaveJob = job;
+                activeSaveTmpPath = tmpPath;
+                activeSaveOutPath = outPath;
+                activeSaveFileName = fname;
+                return true;
             }
             catch (Exception e)
             {
                 error = e.Message;
-                return null;
+                TryDelete(tmpPath);
+                return false;
             }
         }
 
         /// <summary>
-        /// Walks every block in the selection bounds. For each chisel block,
-        /// reads its 16x16x16 voxel grid + per-voxel material indices and pastes
-        /// them into a global voxel grid spanning the whole selection.
-        /// Empty / non-chisel blocks contribute no voxels.
+        /// Advances the active save by at most <paramref name="budgetMs"/> (always at
+        /// least one block). Returns true once the job finished, succeeded or failed;
+        /// otherwise false with <paramref name="fname"/> null.
         /// </summary>
-        private GeneratedShape ExtractShape(out int chiselBlocksFound,
-            out Dictionary<byte, AssetLocation> paletteToBlock)
+        public bool PumpSave(int budgetMs, out string fname, out string error, out MaterialMapping mapping)
         {
-            chiselBlocksFound = 0;
-            paletteToBlock = new Dictionary<byte, AssetLocation>();
-            var bounds = GetSelectionBounds();
-            if (bounds == null) return null;
-            var (min, max) = bounds.Value;
+            fname = null;
+            error = null;
+            mapping = null;
+            var job = activeSaveJob;
+            if (job == null)
+            {
+                error = "No copy save in progress.";
+                return true;
+            }
 
-            int blocksX = max.X - min.X + 1;
-            int blocksY = max.Y - min.Y + 1;
-            int blocksZ = max.Z - min.Z + 1;
+            string tmpPath = activeSaveTmpPath;
+            try
+            {
+                if (!job.Run(budgetMs)) return false;
 
-            const int MAX_AXIS_BLOCKS = 16;
-            if (blocksX > MAX_AXIS_BLOCKS || blocksY > MAX_AXIS_BLOCKS || blocksZ > MAX_AXIS_BLOCKS)
-                throw new InvalidOperationException(
-                    $"Selection too large: {blocksX}×{blocksY}×{blocksZ} blocks. Max {MAX_AXIS_BLOCKS} per axis (.vox limit 256 voxels).");
+                activeSaveJob = null;
+                string outPath = activeSaveOutPath;
+                string fileName = activeSaveFileName;
+                activeSaveTmpPath = activeSaveOutPath = activeSaveFileName = null;
+                job.Dispose();
 
-            int sizeX = blocksX * 16;
-            int sizeY = blocksY * 16;
-            int sizeZ = blocksZ * 16;
+                if (job.ChiselBlocksFound == 0)
+                {
+                    TryDelete(tmpPath);
+                    error = "No chisel blocks in selection.";
+                    return true;
+                }
 
-            var voxels = new byte[sizeX, sizeY, sizeZ];
+                // Publish only a complete file so a failed save never leaves a
+                // half-written model the browser would try to load.
+                File.Move(tmpPath, outPath);
 
-            // blockId → palette index. Palette idx 1..254 (255 reserved as sentinel,
-            // 0 = empty). VoxelArrayConverter / VoxelsStorage uses the same convention.
-            var blockIdToPalette = new Dictionary<int, byte>();
-            byte nextPaletteIdx = 1;
+                // Build a MaterialMapping from the per-palette block codes we collected.
+                if (job.PaletteToBlock != null && job.PaletteToBlock.Count > 0)
+                {
+                    mapping = new MaterialMapping();
+                    foreach (var kv in job.PaletteToBlock)
+                        mapping.Assign(kv.Key, kv.Value);
+                }
 
-            var palette = new byte[256][];
-            for (int i = 0; i < 256; i++) palette[i] = new byte[] { 180, 180, 180, 255 };
+                Cancel();
+                fname = fileName;
+                return true;
+            }
+            catch (Exception e)
+            {
+                activeSaveJob = null;
+                activeSaveTmpPath = activeSaveOutPath = activeSaveFileName = null;
+                try { job.Dispose(); } catch { }
+                TryDelete(tmpPath);
+                error = e.Message;
+                fname = null;
+                mapping = null;
+                return true;
+            }
+        }
 
-            for (int bx = 0; bx < blocksX; bx++)
-                for (int by = 0; by < blocksY; by++)
-                    for (int bz = 0; bz < blocksZ; bz++)
+        public void CancelSave()
+        {
+            var job = activeSaveJob;
+            string tmp = activeSaveTmpPath;
+            activeSaveJob = null;
+            activeSaveTmpPath = activeSaveOutPath = activeSaveFileName = null;
+            if (job != null)
+            {
+                try { job.Dispose(); } catch { }
+            }
+            TryDelete(tmp);
+        }
+
+        private static void TryDelete(string path)
+        {
+            if (string.IsNullOrEmpty(path)) return;
+            try { if (File.Exists(path)) File.Delete(path); } catch { }
+        }
+
+        /// <summary>
+        /// Walks every block in the selection bounds one bounded tile (8³ blocks)
+        /// at a time. Each tile becomes one 128³ or smaller .vox model; ACBA v2
+        /// records its block offset so selections larger than the 256-voxel
+        /// single-model limit still round-trip. Empty / non-chisel blocks
+        /// contribute no voxels.
+        /// </summary>
+        private const int COPY_TILE_BLOCKS = 8;
+        private const int COPY_TILE_WRITE_BATCH_CELLS = 8192;
+
+        private sealed class CopySaveJob : IDisposable
+        {
+            private readonly CopyModeManager owner;
+            private readonly ICoreClientAPI capi;
+            private readonly BlockPos min;
+            private readonly int blocksX, blocksY, blocksZ;
+            private readonly VoxFileWriter.BlockAlignedTileWriter writer;
+            private readonly byte[][] palette = new byte[256][];
+            private readonly Dictionary<int, byte> blockIdToPalette = new Dictionary<int, byte>();
+            public readonly Dictionary<byte, AssetLocation> PaletteToBlock = new Dictionary<byte, AssetLocation>();
+            private int nextPaletteIdx = 1;
+            private int tileIndex, tileX, tileY, tileZ;
+            private int tileBXSize, tileBYSize, tileBZSize;
+            private int bx, by, bz;
+            private byte[,,] voxels;
+            private int tileVoxelCount;
+            private bool writingTile;
+            private bool disposed;
+            public long ProcessedBlocks { get; private set; }
+            public readonly long TotalBlocks;
+            public int ChiselBlocksFound { get; private set; }
+
+            public CopySaveJob(CopyModeManager owner, ICoreClientAPI capi, BlockPos min, BlockPos max,
+                int blocksX, int blocksY, int blocksZ, string tmpPath)
+            {
+                this.owner = owner;
+                this.capi = capi;
+                this.min = min;
+                this.blocksX = blocksX;
+                this.blocksY = blocksY;
+                this.blocksZ = blocksZ;
+                TotalBlocks = (long)blocksX * blocksY * blocksZ;
+                for (int i = 0; i < palette.Length; i++) palette[i] = new byte[] { 180, 180, 180, 255 };
+                writer = new VoxFileWriter.BlockAlignedTileWriter(
+                    tmpPath, blocksX, blocksY, blocksZ, COPY_TILE_BLOCKS, palette);
+            }
+
+            public bool Run(int budgetMs)
+            {
+                var sw = System.Diagnostics.Stopwatch.StartNew();
+                while (true)
+                {
+                    if (writingTile)
                     {
-                        var worldPos = new BlockPos(min.X + bx, min.Y + by, min.Z + bz, 0);
-                        var be = capi.World.BlockAccessor.GetBlockEntity(worldPos);
-                        if (!(be is BlockEntityMicroBlock micro)) continue;
-
-                        chiselBlocksFound++;
-                        micro.ConvertToVoxels(out BoolArray16x16x16 vox, out byte[,,] materials);
-                        if (vox == null || materials == null) continue;
-                        int[] blockIds = micro.BlockIds;
-                        if (blockIds == null) continue;
-
-                        for (int vx = 0; vx < 16; vx++)
-                            for (int vy = 0; vy < 16; vy++)
-                                for (int vz = 0; vz < 16; vz++)
-                                {
-                                    if (!vox[vx, vy, vz]) continue;
-                                    byte matIdx = materials[vx, vy, vz];
-                                    if (matIdx >= blockIds.Length) continue;
-                                    int blockId = blockIds[matIdx];
-                                    if (blockId == 0) continue;
-
-                                    if (!blockIdToPalette.TryGetValue(blockId, out byte pIdx))
-                                    {
-                                        if (nextPaletteIdx >= 255)
-                                        {
-                                            // Out of palette slots — bucket extras into the last used slot
-                                            pIdx = (byte)(nextPaletteIdx - 1);
-                                        }
-                                        else
-                                        {
-                                            pIdx = nextPaletteIdx++;
-                                            var block = capi.World.GetBlock(blockId);
-                                            palette[pIdx] = SampleBlockColor(block, worldPos);
-                                            blockIdToPalette[blockId] = pIdx;
-                                            // Record the source block so callers can build a
-                                            // pre-populated MaterialMapping for the saved .vox.
-                                            if (block?.Code != null)
-                                                paletteToBlock[pIdx] = block.Code.Clone();
-                                        }
-                                    }
-
-                                    voxels[bx * 16 + vx, by * 16 + vy, bz * 16 + vz] = pIdx;
-                                }
+                        if (writer.WriteTileBatch(COPY_TILE_WRITE_BATCH_CELLS))
+                        {
+                            writer.EndTile();
+                            tileIndex++;
+                            writingTile = false;
+                            voxels = null;
+                            if (AdvanceTile())
+                            {
+                                writer.Finish();
+                                return true;
+                            }
+                        }
+                        if (budgetMs <= 0 || sw.ElapsedMilliseconds >= budgetMs) return false;
+                        continue;
                     }
 
-            if (chiselBlocksFound == 0) return null;
+                    if (voxels == null) PrepareTile();
+                    ProcessBlock();
+                    ProcessedBlocks++;
+                    if (AdvanceBlock())
+                    {
+                        writer.BeginTile(tileIndex, new GeneratedShape { Voxels = voxels, Palette = palette }, tileVoxelCount);
+                        writingTile = true;
+                    }
+                    if (budgetMs <= 0 || sw.ElapsedMilliseconds >= budgetMs) return false;
+                }
+            }
 
-            return new GeneratedShape { Voxels = voxels, Palette = palette };
+            private void PrepareTile()
+            {
+                tileBXSize = Math.Min(COPY_TILE_BLOCKS, blocksX - tileX);
+                tileBYSize = Math.Min(COPY_TILE_BLOCKS, blocksY - tileY);
+                tileBZSize = Math.Min(COPY_TILE_BLOCKS, blocksZ - tileZ);
+                voxels = new byte[tileBXSize * 16, tileBYSize * 16, tileBZSize * 16];
+                bx = by = bz = 0;
+                tileVoxelCount = 0;
+            }
+
+            private void ProcessBlock()
+            {
+                var worldPos = new BlockPos(min.X + tileX + bx, min.Y + tileY + by, min.Z + tileZ + bz, 0);
+                if (capi.World.BlockAccessor.GetChunkAtBlockPos(worldPos) == null)
+                    throw new InvalidOperationException($"Selection contains an unloaded chunk at {worldPos}; copy aborted.");
+                var be = capi.World.BlockAccessor.GetBlockEntity(worldPos);
+                if (!(be is BlockEntityMicroBlock micro)) return;
+
+                ChiselBlocksFound++;
+                BoolArray16x16x16 vox;
+                byte[,,] materials;
+                try
+                {
+                    micro.ConvertToVoxels(out vox, out materials);
+                }
+                catch (Exception ex)
+                {
+                    throw new InvalidOperationException(
+                        $"Chisel block at {worldPos} has unreadable voxel data; copy aborted.", ex);
+                }
+                if (vox == null || materials == null
+                    || materials.GetLength(0) != 16 || materials.GetLength(1) != 16 || materials.GetLength(2) != 16)
+                    throw new InvalidOperationException($"Chisel block at {worldPos} has unreadable voxel data; copy aborted.");
+                int[] blockIds = micro.BlockIds;
+                if (blockIds == null || blockIds.Length == 0)
+                    throw new InvalidOperationException($"Chisel block at {worldPos} has no material IDs; copy aborted.");
+
+                for (int vx = 0; vx < 16; vx++)
+                    for (int vy = 0; vy < 16; vy++)
+                        for (int vz = 0; vz < 16; vz++)
+                        {
+                            if (!vox[vx, vy, vz]) continue;
+                            byte matIdx = materials[vx, vy, vz];
+                            if (matIdx >= blockIds.Length)
+                                throw new InvalidOperationException(
+                                    $"Chisel block at {worldPos} has invalid material index {matIdx}; copy aborted.");
+                            int blockId = blockIds[matIdx];
+                            if (blockId <= 0)
+                                throw new InvalidOperationException(
+                                    $"Chisel block at {worldPos} has invalid block ID {blockId}; copy aborted.");
+
+                            if (!blockIdToPalette.TryGetValue(blockId, out byte pIdx))
+                            {
+                                if (nextPaletteIdx > 255)
+                                    throw new InvalidOperationException("Selection uses more than 255 distinct block types; copy aborted to preserve materials.");
+                                var block = capi.World.GetBlock(blockId);
+                                if (block == null || block.BlockId != blockId || block.Code == null
+                                    || string.IsNullOrEmpty(block.Code.Path))
+                                    throw new InvalidOperationException(
+                                        $"Chisel block at {worldPos} references invalid block {blockId}; copy aborted.");
+                                pIdx = (byte)nextPaletteIdx++;
+                                palette[pIdx] = owner.SampleBlockColor(block, worldPos);
+                                blockIdToPalette[blockId] = pIdx;
+                                PaletteToBlock[pIdx] = block.Code.Clone();
+                            }
+
+                            voxels[bx * 16 + vx, by * 16 + vy, bz * 16 + vz] = pIdx;
+                            tileVoxelCount++;
+                        }
+            }
+
+            private bool AdvanceBlock()
+            {
+                bz++;
+                if (bz < tileBZSize) return false;
+                bz = 0; by++;
+                if (by < tileBYSize) return false;
+                by = 0; bx++;
+                return bx >= tileBXSize;
+            }
+
+            private bool AdvanceTile()
+            {
+                tileZ += COPY_TILE_BLOCKS;
+                if (tileZ < blocksZ) return false;
+                tileZ = 0; tileY += COPY_TILE_BLOCKS;
+                if (tileY < blocksY) return false;
+                tileY = 0; tileX += COPY_TILE_BLOCKS;
+                return tileX >= blocksX;
+            }
+
+            public void Dispose()
+            {
+                if (disposed) return;
+                disposed = true;
+                try { writer.Dispose(); } catch { }
+            }
         }
 
         private byte[] SampleBlockColor(Block block, BlockPos pos)

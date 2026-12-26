@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using Cairo;
 using Vintagestory.API.Client;
@@ -10,7 +10,8 @@ namespace AutomaticChiselling
         Hidden,
         ModelLoaded,  // model loaded, waiting for position/start
         Chiseling,    // actively chiseling
-        Paused        // paused
+        Paused,       // paused
+        Incomplete    // stopped without confirming completion (no numeric progress)
     }
 
     public class ProgressHud : HudElement
@@ -35,16 +36,15 @@ namespace AutomaticChiselling
         // own the model — it just emits the click; ModelingMod flips the flag
         // on the active VoxelsStorage and rebuilds the highlight grid.
         public Action OnCenterToggleClicked;
-        // Toggles "voxel-shift mode" — when ON, arrow keys nudge the model by
-        // one voxel instead of rotating it.
-        public Action OnVoxelShiftToggleClicked;
         // Toggles "carve mode" — when ON, the conveyor leaves envelope blocks
         // that hold no model voxels untouched, instead of breaking them.
         public Action OnCarveToggleClicked;
+        // Fired after every state transition so the placement HUD can mirror
+        // whether the model is in a placeable phase.
+        public Action<ChiselHudState> OnStateChanged;
         // Mirrored from the storage so the button can render the right label.
         // Caller updates this via SetCenterEnabled(...) after each toggle.
         private bool centerEnabled = false;
-        private bool voxelShiftEnabled = false;
         private bool carveEnabled = false;
 
         /// <summary>
@@ -121,6 +121,33 @@ namespace AutomaticChiselling
             state = ChiselHudState.ModelLoaded;
             ComposeHud();
             TryOpen();
+            OnStateChanged?.Invoke(state);
+        }
+
+        /// <summary>
+        /// Shows an honest incomplete state: the run stopped without confirming
+        /// completion, so no numeric percentage is shown.
+        /// </summary>
+        public void ShowIncomplete()
+        {
+            progress = 0f;
+            remainingSeconds = -1;
+            state = ChiselHudState.Incomplete;
+            ComposeHud();
+            lastUpdateMs = capi.ElapsedMilliseconds;
+            if (!IsOpened()) TryOpen();
+            OnStateChanged?.Invoke(state);
+        }
+
+        /// <summary>Clears the incomplete state on a new Start attempt.</summary>
+        public void ClearIncomplete()
+        {
+            if (state != ChiselHudState.Incomplete) return;
+            progress = 0f;
+            remainingSeconds = -1;
+            state = ChiselHudState.ModelLoaded;
+            ComposeHud();
+            OnStateChanged?.Invoke(state);
         }
 
         /// <summary>
@@ -132,15 +159,6 @@ namespace AutomaticChiselling
         {
             if (centerEnabled == on) return;
             centerEnabled = on;
-            if (state == ChiselHudState.Hidden) return;
-            if (mouseHeld) { deferredRecompose = true; return; }
-            ComposeHud();
-        }
-
-        public void SetVoxelShiftEnabled(bool on)
-        {
-            if (voxelShiftEnabled == on) return;
-            voxelShiftEnabled = on;
             if (state == ChiselHudState.Hidden) return;
             if (mouseHeld) { deferredRecompose = true; return; }
             ComposeHud();
@@ -169,6 +187,7 @@ namespace AutomaticChiselling
             ComposeHud();
             lastUpdateMs = capi.ElapsedMilliseconds;
             if (!IsOpened()) TryOpen();
+            OnStateChanged?.Invoke(state);
         }
 
         public void ShowPaused()
@@ -176,6 +195,7 @@ namespace AutomaticChiselling
             state = ChiselHudState.Paused;
             ComposeHud();
             lastUpdateMs = capi.ElapsedMilliseconds;
+            OnStateChanged?.Invoke(state);
         }
 
         public void Hide()
@@ -185,6 +205,7 @@ namespace AutomaticChiselling
             remainingSeconds = -1;
             lastUpdateMs = 0;
             TryClose();
+            OnStateChanged?.Invoke(state);
         }
 
         // Set while the user is holding down a mouse button anywhere over the
@@ -213,6 +234,8 @@ namespace AutomaticChiselling
 
         public void UpdateProgress(float percent, int remainingSec = -1)
         {
+            // Incomplete is a non-numeric state; ignore stale conveyor updates.
+            if (state == ChiselHudState.Incomplete) return;
             progress = Math.Clamp(percent, 0f, 100f);
             remainingSeconds = remainingSec;
 
@@ -247,6 +270,7 @@ namespace AutomaticChiselling
                 case ChiselHudState.Paused:    return Lang.T("PAUSED");
                 case ChiselHudState.Chiseling: return FormatTime(remainingSeconds) ?? "...";
                 case ChiselHudState.ModelLoaded: return Lang.T("Ready");
+                case ChiselHudState.Incomplete: return Lang.T("Incomplete");
                 default: return "";
             }
         }
@@ -259,38 +283,29 @@ namespace AutomaticChiselling
             {
                 // --- Layout (single row): [ETA] [progress bar] [Start/Pause] [Stop] ---
                 // Optional CENTER toggle is inserted between the bar and the action
-                // buttons in the placement state (state == ModelLoaded). It's the
+                // buttons in the placement states (ModelLoaded / Incomplete). It's the
                 // only state where centering makes sense to flip; once chiseling
                 // starts the bbox is already locked in.
                 const double H        = 28;
+                const double ETA_W    = 88; // fits localized Incomplete label
                 const double BAR_W    = 250;
                 const double BTN1_W   = 64;
                 const double BTN_GAP  = 6;
                 const double BTN2_W   = 54;
                 const double CENTER_W = 110; // "Center: ON" / "Центр: ВЫКЛ" — Russian is the longest
-                const double SHIFT_W  = 110; // "Voxel-shift: ON" / "Сдвиг: ВЫКЛ"
                 const double CARVE_W  = 110; // "Carve: ON" / "В блок: ВЫКЛ"
                 const double GAP      = 10;
                 const double PAD      = 12;   // symmetric padding on ALL four sides
 
-                bool showPlacementBtns = state == ChiselHudState.ModelLoaded;
+                bool showPlacementBtns = state == ChiselHudState.ModelLoaded
+                    || state == ChiselHudState.Incomplete;
 
-                // Symmetric side groups → progress bar lands on the panel's
-                // geometric horizontal centre. With the placement-only toggles
-                // (Center + Voxel-shift + Carve) we widen the left side to keep
-                // the bar visually balanced.
-                double SIDE_W = BTN1_W + BTN_GAP + BTN2_W; // 124
-                if (showPlacementBtns) SIDE_W += CENTER_W + BTN_GAP + SHIFT_W + BTN_GAP + CARVE_W + BTN_GAP;
-
-                // Children are placed at (0,0) origin: WithFixedPadding(PAD) below
-                // wraps the row with PAD on every side, so the content sits at
-                // the panel's geometric centre vertically as well — no manual
-                // top/bottom magic numbers, no asymmetric drift.
+                // Compact left label: no reserved blank column, so the visible
+                // controls and the padded panel share one centered group.
                 double etaX  = 0;
-                double barX  = etaX + SIDE_W + GAP;
+                double barX  = etaX + ETA_W + GAP;
                 double centerX = barX  + BAR_W  + GAP;
-                double shiftX  = centerX + CENTER_W + BTN_GAP;
-                double carveX  = shiftX  + SHIFT_W  + BTN_GAP;
+                double carveX  = centerX + CENTER_W + BTN_GAP;
                 double btn1X = showPlacementBtns ? carveX + CARVE_W + BTN_GAP : barX + BAR_W + GAP;
                 double btn2X = btn1X + BTN1_W + BTN_GAP;
 
@@ -307,10 +322,9 @@ namespace AutomaticChiselling
                 const double WARN_GAP = 4;
                 double rowY = hasWarning ? WARN_H + WARN_GAP : 0;
 
-                var etaBounds  = ElementBounds.Fixed(etaX,  rowY, SIDE_W, H);
+                var etaBounds  = ElementBounds.Fixed(etaX,  rowY, ETA_W, H);
                 var barBounds  = ElementBounds.Fixed(barX,  rowY, BAR_W,  H);
                 var centerBounds = ElementBounds.Fixed(centerX, rowY, CENTER_W, H);
-                var shiftBounds  = ElementBounds.Fixed(shiftX,  rowY, SHIFT_W,  H);
                 var carveBounds  = ElementBounds.Fixed(carveX,  rowY, CARVE_W,  H);
                 var btn1Bounds = ElementBounds.Fixed(btn1X, rowY, BTN1_W, H);
                 var btn2Bounds = ElementBounds.Fixed(btn2X, rowY, BTN2_W, H);
@@ -326,9 +340,9 @@ namespace AutomaticChiselling
                 if (showPlacementBtns)
                 {
                     if (hasWarning)
-                        bgBounds.WithChildren(warnBounds, etaBounds, barBounds, centerBounds, shiftBounds, carveBounds, btn1Bounds, btn2Bounds);
+                        bgBounds.WithChildren(warnBounds, etaBounds, barBounds, centerBounds, carveBounds, btn1Bounds, btn2Bounds);
                     else
-                        bgBounds.WithChildren(etaBounds, barBounds, centerBounds, shiftBounds, carveBounds, btn1Bounds, btn2Bounds);
+                        bgBounds.WithChildren(etaBounds, barBounds, centerBounds, carveBounds, btn1Bounds, btn2Bounds);
                 }
                 else
                 {
@@ -340,15 +354,13 @@ namespace AutomaticChiselling
 
                 string btnText = (state == ChiselHudState.Chiseling) ? Lang.T("Pause") : Lang.T("Start");
                 string centerText = centerEnabled ? Lang.T("Center: ON") : Lang.T("Center: OFF");
-                string shiftText  = voxelShiftEnabled ? Lang.T("Shift: ON")  : Lang.T("Shift: OFF");
                 string carveText  = carveEnabled ? Lang.T("Carve: ON") : Lang.T("Carve: OFF");
 
-                // No AddShadedDialogBG — the panel frame is intentionally omitted;
-                // only the elements themselves render (ETA text, progress bar,
-                // buttons). bgBounds still drives FitToChildren layout maths so
-                // the row stays centred and the dialog has the right hit area.
+                // Voxel panel backdrop is drawn first, behind ETA, progress and buttons;
+                // bgBounds drives FitToChildren layout so the row stays centred.
                 var compo = capi.Gui
                     .CreateCompo("autochisel_hud", dialogBounds)
+                    .AddStaticCustomDraw(bgBounds, DrawVoxelPanelBg)
                     .BeginChildElements(bgBounds);
 
                 if (hasWarning)
@@ -360,17 +372,17 @@ namespace AutomaticChiselling
 
                 if (showPlacementBtns)
                 {
-                    compo = compo.AddSmallButton(centerText, OnCenterBtn, centerBounds,
-                        EnumButtonStyle.Small, "btnCenter");
-                    compo = compo.AddSmallButton(shiftText, OnShiftBtn, shiftBounds,
-                        EnumButtonStyle.Small, "btnShift");
-                    compo = compo.AddSmallButton(carveText, OnCarveBtn, carveBounds,
-                        EnumButtonStyle.Small, "btnCarve");
+                    compo = compo.AddVoxelButton(capi, centerText, OnCenterBtn, centerBounds,
+                        "btnCenter", VoxelButtonStyle.Normal, 12f, centerEnabled);
+                    compo = compo.AddVoxelButton(capi, carveText, OnCarveBtn, carveBounds,
+                        "btnCarve", VoxelButtonStyle.Normal, 12f, carveEnabled);
                 }
 
                 Composers["autochisel_hud"] = compo
-                    .AddSmallButton(btnText, OnStartPauseBtn, btn1Bounds, EnumButtonStyle.Small, "btnStartPause")
-                    .AddSmallButton(Lang.T("Stop"), OnStopBtn,      btn2Bounds, EnumButtonStyle.Small, "btnStop")
+                    .AddVoxelButton(capi, btnText, OnStartPauseBtn, btn1Bounds, "btnStartPause",
+                        VoxelButtonStyle.Primary, 12f)
+                    .AddVoxelButton(capi, Lang.T("Stop"), OnStopBtn, btn2Bounds, "btnStop",
+                        VoxelButtonStyle.Normal, 12f)
                     .EndChildElements()
                     .Compose();
             }
@@ -380,26 +392,28 @@ namespace AutomaticChiselling
             }
         }
 
+        private void DrawVoxelPanelBg(Context ctx, ImageSurface surface, ElementBounds bounds)
+        {
+            VoxelTheme.DrawChrome(capi, ctx, bounds.bgDrawX, bounds.bgDrawY, bounds.OuterWidth, bounds.OuterHeight,
+                "", false, 0, false, false);
+        }
+
         private void DrawEtaText(Context ctx, ImageSurface surface, ElementBounds bounds)
         {
             string text = BuildEtaText();
             if (string.IsNullOrEmpty(text)) return;
 
-            ctx.SelectFontFace("Sans", FontSlant.Normal, FontWeight.Bold);
-            ctx.SetFontSize(GuiElement.scaled(14));
+            UiFonts.SelectMono(ctx, FontWeight.Bold);
+            ctx.SetFontSize(GuiElement.scaled(13));
 
             var ext = ctx.TextExtents(text);
-            // Right-align: text's right edge sits at bounds' right edge (less a small inner gap).
-            // Vertical-centre: same formula as the bar's "%" — independent of GUI scale.
-            const double RIGHT_GAP = 4;
-            double tx = bounds.drawX + bounds.InnerWidth - ext.Width - ext.XBearing - RIGHT_GAP;
+            double tx = bounds.drawX + (bounds.InnerWidth - ext.Width) / 2 - ext.XBearing;
             double ty = bounds.drawY + (bounds.InnerHeight - ext.Height) / 2 - ext.YBearing;
 
-            // Subtle shadow for legibility on the dialog BG, then the white glyphs.
-            ctx.SetSourceRGBA(0, 0, 0, 0.55);
-            ctx.MoveTo(tx + 1, ty + 1);
+            VoxelTheme.SetColor(ctx, 17, 31, 32, 0.95);
+            ctx.MoveTo(tx, ty + GuiElement.scaled(2));
             ctx.ShowText(text);
-            ctx.SetSourceRGBA(1, 1, 1, 0.92);
+            VoxelTheme.SetColor(ctx, 253, 240, 205, 1);
             ctx.MoveTo(tx, ty);
             ctx.ShowText(text);
         }
@@ -409,34 +423,32 @@ namespace AutomaticChiselling
             if (string.IsNullOrEmpty(warningText)) return;
 
             // Measure first so we can size the pill to fit (no clipping for long text).
-            ctx.SelectFontFace("Sans", FontSlant.Normal, FontWeight.Bold);
-            ctx.SetFontSize(GuiElement.scaled(13));
+            UiFonts.SelectMono(ctx, FontWeight.Bold);
+            ctx.SetFontSize(GuiElement.scaled(12));
             var ext = ctx.TextExtents(warningText);
 
-            double padX = GuiElement.scaled(14);
+            double padX = GuiElement.scaled(12);
             double pillH = bounds.InnerHeight;
             double pillW = ext.Width + padX * 2;
-            // Clamp to the available row width so we never paint outside the HUD.
             if (pillW > bounds.InnerWidth) pillW = bounds.InnerWidth;
             double pillX = bounds.drawX + (bounds.InnerWidth - pillW) / 2;
             double pillY = bounds.drawY;
-            double r = Math.Min(4, pillH / 2);
 
-            // Amber pill — warm enough to read as "attention", soft enough not to scream.
-            ctx.SetSourceRGBA(0.55, 0.32, 0.10, 0.92);
-            RoundRect(ctx, pillX, pillY, pillW, pillH, r);
-            ctx.Fill();
-            ctx.SetSourceRGBA(0.95, 0.65, 0.25, 0.85);
-            RoundRect(ctx, pillX + 0.5, pillY + 0.5, pillW - 1, pillH - 1, r);
-            ctx.LineWidth = 1; ctx.Stroke();
+            VoxelTheme.FillBox(ctx, pillX, pillY, pillW, pillH, 23, 35, 38, 0.95);
+            VoxelTheme.FillBox(ctx, pillX, pillY, pillW, GuiElement.scaled(2), 255, 203, 131, 0.65);
+            VoxelTheme.SetColor(ctx, 255, 203, 131, 0.85);
+            ctx.LineWidth = Math.Max(1, GuiElement.scaled(1));
+            ctx.Rectangle(pillX + 0.5, pillY + 0.5, pillW - 1, pillH - 1);
+            ctx.Stroke();
 
-            // Centred text inside the pill
             double tx = pillX + (pillW - ext.Width) / 2 - ext.XBearing;
             double ty = pillY + (pillH - ext.Height) / 2 - ext.YBearing;
-            ctx.SetSourceRGBA(0, 0, 0, 0.55);
-            ctx.MoveTo(tx + 1, ty + 1); ctx.ShowText(warningText);
-            ctx.SetSourceRGBA(1, 0.96, 0.85, 0.97);
-            ctx.MoveTo(tx, ty);         ctx.ShowText(warningText);
+            VoxelTheme.SetColor(ctx, 17, 31, 32, 0.95);
+            ctx.MoveTo(tx, ty + GuiElement.scaled(1));
+            ctx.ShowText(warningText);
+            VoxelTheme.SetColor(ctx, 255, 203, 131, 1);
+            ctx.MoveTo(tx, ty);
+            ctx.ShowText(warningText);
         }
 
         private void DrawProgressBar(Context ctx, ImageSurface surface, ElementBounds bounds)
@@ -445,46 +457,54 @@ namespace AutomaticChiselling
             double y = bounds.drawY;
             double w = bounds.InnerWidth;
             double h = bounds.InnerHeight;
+            bool incomplete = state == ChiselHudState.Incomplete;
             double pct = Math.Clamp(progress / 100.0, 0.0, 1.0);
-            double r = Math.Min(4, h / 2);
+            double s = GuiElement.scaled(1);
+            double bh = Math.Min(h, 14 * s);
+            double by = y + (h - bh) / 2;
 
-            // Track
-            ctx.SetSourceRGBA(0.07, 0.07, 0.09, 0.90);
-            RoundRect(ctx, x, y, w, h, r);
-            ctx.Fill();
+            // Inset track (#172326, border #10181b).
+            VoxelTheme.DrawInset(ctx, x + 2 * s, by, w - 4 * s, bh, 1.0);
 
-            // Fill — keep at least 2r+1 wide so the rounded corners stay visible
-            // even at very low percentages, otherwise a 1% bar reads as empty.
-            if (pct > 0.001)
+            // Incomplete has no trustworthy numeric progress: draw no segments.
+            if (!incomplete)
             {
-                double fillW = Math.Max(2 * r + 1, w * pct);
-                if (state == ChiselHudState.Paused)
-                    ctx.SetSourceRGBA(0.86, 0.62, 0.20, 0.95); // amber
-                else
-                    ctx.SetSourceRGBA(0.40, 0.78, 0.42, 0.95); // green
-                RoundRect(ctx, x, y, fillW, h, r);
-                ctx.Fill();
+                // 36 real-progress segments, lit if i < floor(p * 36).
+                const int Segments = 36;
+                int lit = (int)Math.Floor(pct * Segments);
+                double gap = Math.Max(1, 1.5 * s);
+                double innerPad = 3 * s;
+                double segW = (w - 4 * s - innerPad * 2 - gap * (Segments - 1)) / Segments;
+                if (segW < 1) segW = 1;
+                double segH = Math.Max(2, bh - innerPad * 2);
+                for (int i = 0; i < Segments; i++)
+                {
+                    double sx = x + 2 * s + innerPad + i * (segW + gap);
+                    bool on = i < lit;
+                    if (on)
+                        VoxelTheme.FillBox(ctx, sx, by + innerPad, segW, segH, 139, 228, 197, 1.0);
+                    else
+                        VoxelTheme.FillBox(ctx, sx, by + innerPad, segW, segH, 29, 43, 46, 0.9);
+                }
             }
 
-            // Outline (inset by 0.5 for crisp 1px stroke)
-            ctx.SetSourceRGBA(0.55, 0.55, 0.60, 0.55);
-            RoundRect(ctx, x + 0.5, y + 0.5, w - 1, h - 1, r);
-            ctx.LineWidth = 1;
-            ctx.Stroke();
-
-            // Percent text — shadowed white, centered both axes
-            ctx.SelectFontFace("Sans", FontSlant.Normal, FontWeight.Bold);
-            ctx.SetFontSize(GuiElement.scaled(13));
-            string label = $"{(int)progress}%";
+            UiFonts.SelectMono(ctx, FontWeight.Bold);
+            ctx.SetFontSize(GuiElement.scaled(12));
+            string label = BuildProgressLabel();
             var ext = ctx.TextExtents(label);
             double tx = x + (w - ext.Width) / 2 - ext.XBearing;
             double ty = y + (h - ext.Height) / 2 - ext.YBearing;
-            ctx.SetSourceRGBA(0, 0, 0, 0.55);
-            ctx.MoveTo(tx + 1, ty + 1);
+            VoxelTheme.SetColor(ctx, 17, 31, 32, 0.95);
+            ctx.MoveTo(tx, ty + GuiElement.scaled(2));
             ctx.ShowText(label);
-            ctx.SetSourceRGBA(1, 1, 1, 0.95);
+            VoxelTheme.SetColor(ctx, 253, 240, 205, 1);
             ctx.MoveTo(tx, ty);
             ctx.ShowText(label);
+        }
+
+        private string BuildProgressLabel()
+        {
+            return state == ChiselHudState.Incomplete ? "—" : $"{(int)progress}%";
         }
 
         private static void RoundRect(Context ctx, double x, double y, double w, double h, double r)
@@ -517,12 +537,6 @@ namespace AutomaticChiselling
         private bool OnCenterBtn()
         {
             OnCenterToggleClicked?.Invoke();
-            return true;
-        }
-
-        private bool OnShiftBtn()
-        {
-            OnVoxelShiftToggleClicked?.Invoke();
             return true;
         }
 

@@ -1,6 +1,7 @@
-using System;
+﻿using System;
 using Cairo;
 using Vintagestory.API.Client;
+using Vintagestory.API.MathTools;
 
 namespace AutomaticChiselling
 {
@@ -22,16 +23,19 @@ namespace AutomaticChiselling
         private const int LOAD_BTN_W = 160;
 
         private readonly string modelName;
-        private readonly VoxelsStorage storage;
+        private VoxelsStorage storage;
         // Optional callback so the preview window can act as a Load shortcut for
         // mono-colour models (the Models-tab row already has a Load button — this
         // mirrors it, same as the Material dialog's centred Load button).
         private readonly Action onLoadRequested;
 
         private ElementBounds previewBoxBounds;
+        private ElementBounds bgBounds;
+        private long openStartMs;
+        private bool closingPlayed;
         private LoadedTexture previewTexture;
-        private double previewYaw = 30 * Math.PI / 180.0;
-        private double previewPitch = 20 * Math.PI / 180.0;
+        private double previewYaw = SceneProjection.DefaultPreviewYaw;
+        private double previewPitch = SceneProjection.DefaultPreviewPitch;
         private bool dragging = false;
         private double dragStartX, dragStartY, dragStartYaw, dragStartPitch;
         private long lastDragRebuildMs = 0;
@@ -45,6 +49,7 @@ namespace AutomaticChiselling
             this.modelName = modelName ?? "model";
             this.storage = storage;
             this.onLoadRequested = onLoadRequested;
+            openStartMs = capi.ElapsedMilliseconds;
             SetupDialog();
             RebuildPreviewTexture();
         }
@@ -66,7 +71,7 @@ namespace AutomaticChiselling
 
             var dialogBounds = ElementStdBounds.AutosizedMainDialog
                 .WithAlignment(EnumDialogArea.CenterMiddle);
-            var bgBounds = ElementBounds.Fixed(0, 0, DLG_W, dlgH);
+            bgBounds = ElementBounds.Fixed(0, 0, DLG_W, dlgH);
 
             // Title bar must fit in the dialog width — DLG_W=380 minus the
             // close-button column gives room for ~28 chars including the "..."
@@ -80,19 +85,16 @@ namespace AutomaticChiselling
             previewBoxBounds = ElementBounds.Fixed(
                 (DLG_W - PV_SIZE) / 2, HEADER_H + PAD, PV_SIZE, PV_SIZE);
 
+            string title = $"{Lang.T("Preview")} — {shortName}";
             var compo = capi.Gui.CreateCompo("autochisel_preview", dialogBounds)
-                .AddShadedDialogBG(bgBounds, true)
-                .AddDialogTitleBar($"{Lang.T("Preview")} — {shortName}", () => TryClose());
+                .AddVoxelChrome(capi, bgBounds, title, true, openStartMs)
+                .AddVoxelCloseButton(capi, bgBounds, () => TryClose());
 
-            // Black backing + thin frame for the 3D viewport
+            // Voxel stage with grid and inset frame for the 3D viewport.
             compo.AddStaticCustomDraw(previewBoxBounds, (ctx, s, b) =>
             {
-                ctx.SetSourceRGBA(0.08, 0.08, 0.1, 0.85);
-                ctx.Rectangle(b.drawX, b.drawY, b.InnerWidth, b.InnerHeight);
-                ctx.Fill();
-                ctx.SetSourceRGBA(0.3, 0.32, 0.35, 0.4);
-                ctx.Rectangle(b.drawX, b.drawY, b.InnerWidth, b.InnerHeight);
-                ctx.LineWidth = 1; ctx.Stroke();
+                VoxelTheme.DrawStage(ctx, b.drawX, b.drawY, b.InnerWidth, b.InnerHeight);
+                VoxelTheme.DrawInset(ctx, b.drawX, b.drawY, b.InnerWidth, b.InnerHeight);
             });
 
             // Centred horizontally under the preview. AddStaticText has no
@@ -103,7 +105,7 @@ namespace AutomaticChiselling
                 Lang.T("Drag inside the preview to rotate."),
                 EnumTextOrientation.Center,
                 ElementBounds.Fixed(0, HEADER_H + PAD + PV_SIZE + 4, DLG_W, 18),
-                CairoFont.WhiteDetailText().WithColor(new double[] { 0.55, 0.65, 0.8, 0.85 })));
+                UiFonts.Apply(CairoFont.WhiteDetailText().WithColor(new double[] { 0.698, 0.784, 0.753, 0.9 }))));
 
             // Load shortcut, centred under the hint — same pattern as
             // MaterialAssignmentDialog uses for coloured models.
@@ -111,10 +113,15 @@ namespace AutomaticChiselling
             {
                 int loadBtnX = (DLG_W - LOAD_BTN_W) / 2;
                 int loadBtnY = HEADER_H + PAD + PV_SIZE + FOOTER_H + 4;
-                compo.AddSmallButton(Lang.T("Load"),
-                    () => { onLoadRequested.Invoke(); return true; },
+                compo.AddVoxelButton(capi, Lang.T("Load"),
+                    () =>
+                    {
+                        VoxelFxOverlay.PlayCarve(capi, previewBoxBounds);
+                        onLoadRequested.Invoke();
+                        return true;
+                    },
                     ElementBounds.Fixed(loadBtnX, loadBtnY, LOAD_BTN_W, LOAD_BTN_H),
-                    EnumButtonStyle.Normal, "btnLoadFromPreview");
+                    "btnLoadFromPreview", VoxelButtonStyle.Primary, 13f);
             }
 
             SingleComposer = compo.Compose();
@@ -122,6 +129,9 @@ namespace AutomaticChiselling
 
         public override void OnRenderGUI(float deltaTime)
         {
+            if (GpuModelPreview.NeedsCpuFallback(previewTexture))
+                RebuildPreviewTexture();
+            VoxelTheme.AnimateComposer(capi, SingleComposer, openStartMs, VoxelTheme.ChromeDurationMs);
             base.OnRenderGUI(deltaTime);
             if (previewTexture != null && previewTexture.TextureId != 0 && previewBoxBounds != null)
             {
@@ -130,14 +140,59 @@ namespace AutomaticChiselling
                 double y = previewBoxBounds.absY + inset;
                 double w = previewBoxBounds.OuterWidth - inset * 2;
                 double h = previewBoxBounds.OuterHeight - inset * 2;
+                // Ghost pulse from the mock-up: 0.6 + 0.1 * sin(t * 0.004), kept readable.
+                float pulse = (float)(0.84 + 0.10 * Math.Sin(capi.ElapsedMilliseconds * 0.004));
                 capi.Render.Render2DTexturePremultipliedAlpha(
-                    previewTexture.TextureId, (float)x, (float)y, (float)w, (float)h, 50f);
+                    previewTexture.TextureId, (float)x, (float)y, (float)w, (float)h, 50f,
+                    new Vec4f(1f, 1f, 1f, pulse));
             }
+            VoxelTheme.DrawLogo(capi, bgBounds);
+            VoxelTheme.DrawRevealMask(capi, bgBounds, openStartMs);
+        }
+
+        private void UpdatePreviewView()
+        {
+            if (previewTexture is GpuPreviewTexture gpu && !gpu.Disposed && !gpu.RenderFailed)
+            {
+                gpu.SetView(previewYaw, previewPitch);
+                return;
+            }
+            RebuildPreviewTexture();
+        }
+
+        public override bool TryClose()
+        {
+            if (!closingPlayed)
+            {
+                closingPlayed = true;
+                VoxelFxOverlay.PlayScatter(capi, bgBounds);
+            }
+            return base.TryClose();
+        }
+
+        public override void OnGuiOpened()
+        {
+            closingPlayed = false;
+            openStartMs = capi.ElapsedMilliseconds;
+            base.OnGuiOpened();
+        }
+
+        public override void OnGuiClosed()
+        {
+            base.OnGuiClosed();
+            ReleaseStorage();
+        }
+
+        internal void ReleaseStorage()
+        {
+            previewTexture?.Dispose();
+            previewTexture = null;
+            storage = null;
         }
 
         public override void OnMouseDown(MouseEvent args)
         {
-            if (previewBoxBounds != null && IsInside(previewBoxBounds, args.X, args.Y))
+            if (SharedUi.Contains(previewBoxBounds, args.X, args.Y))
             {
                 dragging = true;
                 dragStartX = args.X; dragStartY = args.Y;
@@ -152,18 +207,15 @@ namespace AutomaticChiselling
         {
             if (dragging)
             {
-                double dx = args.X - dragStartX;
-                double dy = args.Y - dragStartY;
-                previewYaw   = dragStartYaw   + dx * (Math.PI / 300.0);
-                previewPitch = dragStartPitch - dy * (Math.PI / 300.0);
-                if (previewPitch >  Math.PI / 2 - 0.05) previewPitch =  Math.PI / 2 - 0.05;
-                if (previewPitch < -Math.PI / 2 + 0.05) previewPitch = -Math.PI / 2 + 0.05;
+                SharedUi.ApplyPreviewDrag(ref previewYaw, ref previewPitch,
+                    dragStartYaw, dragStartPitch,
+                    args.X - dragStartX, args.Y - dragStartY);
 
                 long now = capi.ElapsedMilliseconds;
-                if (now - lastDragRebuildMs >= 33)
+                if (SharedUi.ShouldRebuildPreviewDrag(now, lastDragRebuildMs))
                 {
                     lastDragRebuildMs = now;
-                    RebuildPreviewTexture();
+                    UpdatePreviewView();
                 }
                 args.Handled = true;
                 return;
@@ -176,7 +228,7 @@ namespace AutomaticChiselling
             if (dragging)
             {
                 dragging = false;
-                RebuildPreviewTexture();
+                UpdatePreviewView();
                 args.Handled = true;
                 return;
             }
@@ -185,14 +237,8 @@ namespace AutomaticChiselling
 
         public override void Dispose()
         {
-            previewTexture?.Dispose();
+            ReleaseStorage();
             base.Dispose();
-        }
-
-        private static bool IsInside(ElementBounds b, double x, double y)
-        {
-            return x >= b.absX && x < b.absX + b.OuterWidth
-                && y >= b.absY && y < b.absY + b.OuterHeight;
         }
     }
 }
